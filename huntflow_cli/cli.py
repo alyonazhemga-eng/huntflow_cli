@@ -1,0 +1,327 @@
+"""
+huntflow-cli — точка входа Click.
+
+Команды:
+  huntflow export      — основная выгрузка кандидатов в Excel
+  huntflow list-stages — показать этапы воронки
+  huntflow logout      — удалить токен из Keychain
+"""
+
+import asyncio
+import sys
+from datetime import datetime
+from typing import Optional
+
+import click
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Prompt
+from rich.table import Table
+
+from huntflow_cli import auth
+from huntflow_cli.export import export as to_excel
+from huntflow_cli.api.async_client import (
+    collect_applications,
+    fetch_profiles,
+    fetch_rejection_reasons,
+)
+from huntflow_cli.api.sync_client import HFClient
+from huntflow_cli.models import CandidateRow, Stage, Vacancy
+
+console = Console()
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def pick_account(api: HFClient) -> dict:
+    """
+    Выбор аккаунта (организации) в Huntflow.
+    Большинство пользователей имеют один — выбор происходит автоматически.
+    Если аккаунтов несколько (например, у агентств или при нескольких юрлицах),
+    предлагается список.
+    """
+    accounts = api.accounts()
+    if not accounts:
+        console.print("[red]Аккаунты не найдены[/red]")
+        sys.exit(1)
+
+    if len(accounts) == 1:
+        console.print(f"[green]✓ Аккаунт:[/green] {accounts[0]['name']}")
+        return accounts[0]
+
+    t = Table(title="Доступные аккаунты")
+    t.add_column("#", style="cyan", width=4)
+    t.add_column("Название")
+    t.add_column("ID", style="dim", width=8)
+    for i, a in enumerate(accounts, 1):
+        t.add_row(str(i), a["name"], str(a["id"]))
+    console.print(t)
+
+    idx = int(Prompt.ask("Выберите аккаунт", default="1")) - 1
+    return accounts[max(0, min(idx, len(accounts) - 1))]
+
+
+def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy]:
+    with console.status("Загружаю вакансии..."):
+        raw = api.vacancies(account_id)
+
+    matched = [
+        Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
+        for v in raw
+        if keyword.lower() in v.get("position", "").lower()
+    ]
+
+    if not matched:
+        console.print(f"[red]Вакансии с '{keyword}' не найдены[/red]")
+        sys.exit(0)
+
+    t = Table(title=f"Найдено вакансий: {len(matched)}")
+    t.add_column("#", style="cyan", width=4)
+    t.add_column("ID", style="dim", width=8)
+    t.add_column("Название", min_width=32)
+    t.add_column("Статус", width=12)
+    for i, v in enumerate(matched, 1):
+        state = "[green]Открыта[/green]" if v.state == "OPEN" else "[dim]Закрыта[/dim]"
+        t.add_row(str(i), str(v.id), v.position, state)
+    console.print(t)
+
+    choice = Prompt.ask("Вакансии (через запятую или 'все')", default="все")
+    if choice.lower() in ("все", "all", "*"):
+        return matched
+
+    try:
+        indices = [int(x.strip()) - 1 for x in choice.split(",")]
+        return [matched[i] for i in indices if 0 <= i < len(matched)]
+    except ValueError:
+        console.print("[yellow]Некорректный ввод — беру все[/yellow]")
+        return matched
+
+
+def resolve_stages(
+    api: HFClient, account_id: int, stage_names: list[str]
+) -> tuple[list[Stage], dict[int, str]]:
+    """
+    Сопоставляет переданные подстроки с реальными названиями этапов в HF.
+    Один этап может совпасть с несколькими подстроками — дедупликация по ID.
+    """
+    with console.status("Загружаю этапы воронки..."):
+        raw = api.pipeline_stages(account_id)
+
+    if not raw:
+        console.print("[yellow]⚠ Не удалось загрузить этапы — забираю всех кандидатов[/yellow]")
+        return [], {}
+
+    all_stages = [Stage(id=s["id"], name=s.get("name", ""), type=s.get("type", "")) for s in raw]
+    stage_map = {s.id: s.name for s in all_stages}
+
+    matched: dict[int, Stage] = {}
+    for name in stage_names:
+        found = [s for s in all_stages if name.lower() in s.name.lower()]
+        if found:
+            for s in found:
+                matched[s.id] = s
+        else:
+            console.print(f"[yellow]⚠ Этап '{name}' не найден (используй list-stages для списка)[/yellow]")
+
+    if not matched:
+        console.print("[red]Ни один этап не распознан — прерываю[/red]")
+        sys.exit(1)
+
+    names_str = ", ".join(s.name for s in matched.values())
+    console.print(f"[green]✓ Этапы:[/green] {names_str}")
+    return list(matched.values()), stage_map
+
+
+def build_candidate_row(
+    app_id: int,
+    profile: dict,
+    vacancy_ids: set[int],
+    stage_ids: set[int],
+    vac_map: dict[int, str],
+    stage_map: dict[int, str],
+    rejection: str,
+    account_id: int,
+) -> CandidateRow:
+    experience = profile.get("experience") or []
+    company = ""
+    if experience:
+        current = next((e for e in experience if not e.get("until")), experience[0])
+        company = current.get("company", "")
+
+    edu = profile.get("education") or {}
+    edu_names: list[str] = []
+    for h in (edu.get("higher", []) if isinstance(edu, dict) else []):
+        n = h.get("name", "").strip()
+        if n:
+            edu_names.append(n)
+
+    return CandidateRow(
+        id=app_id,
+        last_name=profile.get("last_name", ""),
+        first_name=profile.get("first_name", ""),
+        company=company,
+        education="; ".join(edu_names[:2]),
+        vacancies="; ".join(vac_map.get(v, str(v)) for v in vacancy_ids),
+        stages="; ".join(stage_map.get(s, str(s)) for s in stage_ids),
+        rejection_reason=rejection,
+        hf_link=f"https://huntflow.ru/accounts/{account_id}/applicants/{app_id}",
+    )
+
+
+# ─── Commands ─────────────────────────────────────────────────────────────────
+
+@click.group()
+def cli():
+    """Huntflow CLI — экспорт кандидатов по этапам воронки."""
+
+
+@cli.command()
+@click.option(
+    "--vacancy", "-v",
+    default="ML",
+    show_default=True,
+    help="Ключевое слово для поиска вакансий (подстрока названия)",
+)
+@click.option(
+    "--stages", "-s",
+    default="Техническое интервью,Финал,Оффер",
+    show_default=True,
+    help="Этапы через запятую (подстрока названия). Можно указать несколько.",
+)
+@click.option(
+    "--output", "-o",
+    default=None,
+    help="Имя выходного .xlsx файла",
+)
+@click.option(
+    "--limit", "-l",
+    default=None,
+    type=int,
+    help="Лимит кандидатов (для тестирования, напр. --limit 10)",
+)
+@click.option(
+    "--no-rejections",
+    is_flag=True,
+    default=False,
+    help="Не загружать причины отказа (быстрее при большом числе кандидатов)",
+)
+def export(
+    vacancy: str,
+    stages: str,
+    output: Optional[str],
+    limit: Optional[int],
+    no_rejections: bool,
+) -> None:
+    """Экспортировать кандидатов из Huntflow в Excel."""
+
+    console.print(Panel.fit(
+        "[bold blue]Huntflow CLI[/bold blue]  [dim]экспорт кандидатов[/dim]",
+        border_style="blue",
+    ))
+
+    if limit:
+        console.print(f"[yellow]⚡ Тестовый режим: не более {limit} кандидатов[/yellow]")
+
+    # ── Setup ─────────────────────────────────────────────────────────────────
+    token = auth.get_token()
+    api = HFClient(token)
+
+    account = pick_account(api)
+    account_id: int = account["id"]
+
+    selected_vacs = pick_vacancies(api, account_id, vacancy)
+    vac_map = {v.id: v.position for v in selected_vacs}
+
+    stage_names = [s.strip() for s in stages.split(",") if s.strip()]
+    selected_stages, stage_map = resolve_stages(api, account_id, stage_names)
+    stage_ids = [s.id for s in selected_stages]
+
+    console.rule()
+
+    # # ── Временная заглушка: функции сбора пока не реализованы ──────────────
+    # console.print("[yellow]⚡ Экспорт временно недоступен — требуется реализация асинхронных функций.[/yellow]")
+    # return
+
+    # ── Collect unique applicant IDs ──────────────────────────────────────────
+    applications = asyncio.run(
+        collect_applications(
+            token=token,
+            account_id=account_id,
+            vacancy_ids=list(vac_map),
+            status_ids=stage_ids,
+            limit=limit,
+        )
+    )
+
+    if not applications:
+        console.print("[yellow]Кандидаты не найдены[/yellow]")
+        sys.exit(0)
+
+    console.print(f"[green]✓ Уникальных кандидатов:[/green] {len(applications)}")
+
+    # ── Fetch profiles & rejections ───────────────────────────────────────────
+    app_ids = list(applications)
+    profiles = asyncio.run(fetch_profiles(token, account_id, app_ids))
+
+    rejections: dict[int, str] = {}
+    if not no_rejections:
+        rejections = asyncio.run(fetch_rejection_reasons(token, account_id, app_ids))
+
+    # ── Build rows ────────────────────────────────────────────────────────────
+    rows = sorted(
+        [
+            build_candidate_row(
+                app_id=aid,
+                profile=profiles.get(aid, {}),
+                vacancy_ids=applications[aid].vacancy_ids,
+                stage_ids=applications[aid].stage_ids,
+                vac_map=vac_map,
+                stage_map=stage_map,
+                rejection=rejections.get(aid, ""),
+                account_id=account_id,
+            )
+            for aid in app_ids
+        ],
+        key=lambda r: (r.last_name, r.first_name),
+    )
+
+    # ── Export ────────────────────────────────────────────────────────────────
+    if not output:
+        ts = datetime.now().strftime("%Y%m%d_%H%M")
+        kw = vacancy.replace(" ", "_")
+        output = f"candidates_{kw}_{ts}.xlsx"
+    if not output.endswith(".xlsx"):
+        output += ".xlsx"
+
+    to_excel(rows, output)
+
+    console.print(f"\n[bold green]✅ Готово![/bold green] → [cyan]{output}[/cyan]")
+    console.print(f"[dim]Экспортировано: {len(rows)} кандидатов[/dim]")
+
+
+@cli.command("list-stages")
+def list_stages() -> None:
+    """Показать все этапы воронки найма (чтобы знать, как указывать в --stages)."""
+    token = auth.get_token()
+    api = HFClient(token)
+    account = pick_account(api)
+
+    stages = api.pipeline_stages(account["id"])
+    if not stages:
+        console.print("[red]Не удалось загрузить этапы[/red]")
+        return
+
+    t = Table(title=f"Этапы воронки — {account['name']}")
+    t.add_column("ID",      style="dim",    width=6)
+    t.add_column("Название",               min_width=30)
+    t.add_column("Тип",     style="dim",    width=16)
+    for s in stages:
+        t.add_row(str(s.get("id")), s.get("name", "—"), s.get("type", "—"))
+    console.print(t)
+    console.print("\n[dim]Используй подстроку названия в --stages, напр.: --stages \"Финал,Оффер\"[/dim]")
+
+
+@cli.command()
+def logout() -> None:
+    """Удалить API токен из macOS Keychain."""
+    auth.clear_token()
