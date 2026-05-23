@@ -1,5 +1,23 @@
 from dataclasses import dataclass, field
 
+# Карта этапов воронки (ID → название)
+# Получена из интерфейса HF, endpoint /applicant/statuses недоступен
+STAGE_MAP: dict[int, str] = {
+    154963: "Новый кандидат",
+    161994: "Резерв",
+    154964: "Первичный контакт",
+    154966: "Интервью с HR",
+    162142: "На рассмотрении у заказчика",
+    162268: "Интервью с нанимающим",
+    154967: "Техническое собеседование",
+    154968: "Финальное интервью",
+    161966: "Проверка СБ",
+    154969: "Выставлен оффер",
+    154971: "Трудоустройство",
+    154970: "Вышел на работу/Hired",
+    154972: "Отказ",
+}
+
 
 @dataclass
 class Stage:
@@ -31,7 +49,7 @@ class CandidateRow:
     first_name: str
     company: str
     education: str
-    vacancies: str       # join названий вакансий
-    stages: str          # join названий этапов
+    vacancies: str
+    stages: str
     rejection_reason: str
     hf_link: str

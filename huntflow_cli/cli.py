@@ -26,7 +26,7 @@ from huntflow_cli.api.async_client import (
     fetch_rejection_reasons,
 )
 from huntflow_cli.api.sync_client import HFClient
-from huntflow_cli.models import CandidateRow, Stage, Vacancy
+from huntflow_cli.models import CandidateRow, Stage, Vacancy, STAGE_MAP
 
 console = Console()
 
@@ -65,10 +65,13 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
     with console.status("Загружаю вакансии..."):
         raw = api.vacancies(account_id)
 
+    # Поддержка нескольких ключевых слов через запятую
+    keywords = [k.strip().lower() for k in keyword.split(",") if k.strip()]
+
     matched = [
         Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
         for v in raw
-        if keyword.lower() in v.get("position", "").lower()
+        if any(kw in v.get("position", "").lower() for kw in keywords)
     ]
 
     if not matched:
@@ -102,26 +105,35 @@ def resolve_stages(
 ) -> tuple[list[Stage], dict[int, str]]:
     """
     Сопоставляет переданные подстроки с реальными названиями этапов в HF.
+    Если API этапов недоступен, использует локальную карту STAGE_MAP.
     Один этап может совпасть с несколькими подстроками — дедупликация по ID.
     """
     with console.status("Загружаю этапы воронки..."):
         raw = api.pipeline_stages(account_id)
 
-    if not raw:
-        console.print("[yellow]⚠ Не удалось загрузить этапы — забираю всех кандидатов[/yellow]")
-        return [], {}
+    if raw:
+        all_stages = [
+            Stage(id=s["id"], name=s.get("name", ""), type=s.get("type", ""))
+            for s in raw
+        ]
+        console.print("[green]✓ Этапы загружены из API[/green]")
+    else:
+        console.print("[yellow]⚠ API этапов недоступен — использую локальную карту[/yellow]")
+        all_stages = [Stage(id=sid, name=name) for sid, name in STAGE_MAP.items()]
 
-    all_stages = [Stage(id=s["id"], name=s.get("name", ""), type=s.get("type", "")) for s in raw]
     stage_map = {s.id: s.name for s in all_stages}
 
     matched: dict[int, Stage] = {}
     for name in stage_names:
-        found = [s for s in all_stages if name.lower() in s.name.lower()]
+        needle = name.lower()
+        found = [s for s in all_stages if needle in s.name.lower()]
         if found:
             for s in found:
                 matched[s.id] = s
         else:
-            console.print(f"[yellow]⚠ Этап '{name}' не найден (используй list-stages для списка)[/yellow]")
+            console.print(
+                f"[yellow]⚠ Этап '{name}' не найден (используй list-stages для списка)[/yellow]"
+            )
 
     if not matched:
         console.print("[red]Ни один этап не распознан — прерываю[/red]")
@@ -307,19 +319,29 @@ def list_stages() -> None:
     account = pick_account(api)
 
     stages = api.pipeline_stages(account["id"])
-    if not stages:
-        console.print("[red]Не удалось загрузить этапы[/red]")
-        return
+    if stages:
+        rows = [
+            Stage(id=s["id"], name=s.get("name", "—"), type=s.get("type", "—"))
+            for s in stages
+        ]
+        title = f"Этапы воронки — {account['name']} (из API)"
+    else:
+        rows = [Stage(id=sid, name=name) for sid, name in STAGE_MAP.items()]
+        title = f"Этапы воронки — {account['name']} (локальная карта)"
+        console.print("[yellow]⚠ API этапов недоступен, показываю локальную карту[/yellow]")
 
-    t = Table(title=f"Этапы воронки — {account['name']}")
-    t.add_column("ID",      style="dim",    width=6)
-    t.add_column("Название",               min_width=30)
-    t.add_column("Тип",     style="dim",    width=16)
-    for s in stages:
-        t.add_row(str(s.get("id")), s.get("name", "—"), s.get("type", "—"))
+    t = Table(title=title)
+    t.add_column("ID", style="dim", width=8)
+    t.add_column("Название", min_width=30)
+    t.add_column("Тип", style="dim", width=16)
+
+    for s in rows:
+        t.add_row(str(s.id), s.name, s.type or "—")
+
     console.print(t)
-    console.print("\n[dim]Используй подстроку названия в --stages, напр.: --stages \"Финал,Оффер\"[/dim]")
-
+    console.print(
+        '\n[dim]Используй подстроку названия в --stages, напр.: --stages "Техническое,Финальное,оффер"[/dim]'
+    )
 
 @cli.command()
 def logout() -> None:
