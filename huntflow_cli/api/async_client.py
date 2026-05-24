@@ -1,10 +1,14 @@
 """
-Асинхронные запросы — загрузка кандидатов и профилей.
+Рабочая стратегия (проверена curl-тестами):
 
-Стратегия:
-- GET /applicants?vacancy={id}&count=100&page=N  (БЕЗ фильтра status)
-- Фильтрация по stage_ids на клиенте через links[].status
-- MAX_CONCURRENT=3 чтобы не получать 429 от HF
+  GET /applicants?status={status_id}&count=100&page=N  ← работает
+  GET /applicants?vacancy={id}                          ← 400
+  GET /applicants?vacancy={id}&status={id}             ← 400 (кроме 154972)
+
+Алгоритм:
+  1. Для каждого status_id — забрать всех кандидатов с этим статусом
+  2. Для каждого кандидата проверить links[] — есть ли ссылка на нужную вакансию
+  3. Дедуплицировать по applicant_id
 """
 
 import asyncio
@@ -22,15 +26,15 @@ MAX_CONCURRENT = 3   # HF rate limit — не увеличивать
 console = Console()
 
 
-async def _fetch_all_for_vacancy(
+async def _fetch_by_status(
     client: httpx.AsyncClient,
     sem: asyncio.Semaphore,
     account_id: int,
-    vacancy_id: int,
+    status_id: int,
 ) -> tuple[int, list[dict]]:
     """
-    Все страницы кандидатов для одной вакансии (без фильтра по статусу).
-    Фильтрация по этапу — на клиенте через links[].status.
+    Все страницы кандидатов с данным статусом.
+    Возвращает (status_id, items).
     """
     items: list[dict] = []
     page = 1
@@ -40,15 +44,15 @@ async def _fetch_all_for_vacancy(
             try:
                 r = await client.get(
                     f"/accounts/{account_id}/applicants",
-                    params={"vacancy": vacancy_id, "count": 100, "page": page},
+                    params={"status": status_id, "count": 100, "page": page},
                 )
                 r.raise_for_status()
                 data = r.json()
             except httpx.HTTPStatusError as e:
-                console.print(f"[dim red]HTTP {e.response.status_code} vac={vacancy_id} p={page}[/dim red]")
+                console.print(f"[dim red]HTTP {e.response.status_code} status={status_id} p={page}[/dim red]")
                 break
             except Exception as e:
-                console.print(f"[dim red]Ошибка vac={vacancy_id} p={page}: {e}[/dim red]")
+                console.print(f"[dim red]Ошибка status={status_id} p={page}: {e}[/dim red]")
                 break
 
         batch = data.get("items", [])
@@ -58,9 +62,9 @@ async def _fetch_all_for_vacancy(
         if page >= total_pages or not batch:
             break
         page += 1
-        await asyncio.sleep(0.3)   # небольшая пауза между страницами
+        await asyncio.sleep(0.3)
 
-    return vacancy_id, items
+    return status_id, items
 
 
 async def collect_applications(
@@ -71,16 +75,13 @@ async def collect_applications(
     limit: Optional[int] = None,
 ) -> dict[int, Application]:
     """
-    Собирает уникальных кандидатов по всем вакансиям, отфильтрованных по этапам.
-
-    Алгоритм:
-    1. Получить всех кандидатов для каждой вакансии
-    2. Для каждого кандидата найти link с нужной вакансией
-    3. Проверить, входит ли link.status в запрошенные stage_ids
-    4. Дедуплицировать по applicant_id
+    Собирает кандидатов:
+      - по каждому status_id через /applicants?status=...
+      - фильтрует по vacancy_ids через links[].vacancy
+      - дедуплицирует по applicant_id
     """
     headers = {"Authorization": f"Bearer {token}"}
-    status_set = set(status_ids)
+    vacancy_set = set(vacancy_ids)
     result: dict[int, Application] = {}
 
     async with httpx.AsyncClient(headers=headers, base_url=BASE_URL, timeout=30) as client:
@@ -94,41 +95,36 @@ async def collect_applications(
             console=console,
         ) as prog:
             task = prog.add_task(
-                "Загружаю кандидатов из вакансий...", total=len(vacancy_ids)
+                "Загружаю кандидатов по этапам...", total=len(status_ids)
             )
 
             for coro in asyncio.as_completed(
-                [_fetch_all_for_vacancy(client, sem, account_id, v) for v in vacancy_ids]
+                [_fetch_by_status(client, sem, account_id, s) for s in status_ids]
             ):
-                vac_id, items = await coro
+                st_id, items = await coro
 
                 for item in items:
                     app_id = item.get("id")
                     if not app_id:
                         continue
 
-                    # Найти link именно для этой вакансии
-                    vac_link = next(
-                        (lnk for lnk in item.get("links", []) if lnk.get("vacancy") == vac_id),
-                        None,
-                    )
-                    if not vac_link:
-                        continue
-
-                    # Фильтр по этапам
-                    link_status = vac_link.get("status")
-                    if status_set and link_status not in status_set:
+                    # Найти links, ведущие к нашим вакансиям
+                    matching_links = [
+                        lnk for lnk in item.get("links", [])
+                        if lnk.get("vacancy") in vacancy_set
+                        and lnk.get("status") == st_id
+                    ]
+                    if not matching_links:
                         continue
 
                     if app_id not in result:
                         result[app_id] = Application(applicant_id=app_id)
 
-                    result[app_id].vacancy_ids.add(vac_id)
-                    result[app_id].stage_ids.add(link_status)
-
-                    # Причина отказа — уже в link, доп. запрос не нужен
-                    if vac_link.get("rejection_reason"):
-                        result[app_id].rejection_reasons[vac_id] = vac_link["rejection_reason"]
+                    for lnk in matching_links:
+                        result[app_id].vacancy_ids.add(lnk["vacancy"])
+                        result[app_id].stage_ids.add(st_id)
+                        if lnk.get("rejection_reason"):
+                            result[app_id].rejection_reasons[lnk["vacancy"]] = lnk["rejection_reason"]
 
                 prog.advance(task)
 
