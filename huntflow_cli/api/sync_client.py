@@ -35,7 +35,7 @@ class HFClient:
         while True:
             data = self._get(
                 f"/accounts/{account_id}/vacancies",
-                {"count": 100, "page": page},
+                {"count": 30, "page": page},
             )
             items = data.get("items", [])
             out.extend(items)

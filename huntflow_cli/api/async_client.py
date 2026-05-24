@@ -44,7 +44,7 @@ async def _fetch_by_status(
             try:
                 r = await client.get(
                     f"accounts/{account_id}/applicants",
-                    params={"status": status_id, "count": 100, "page": page},
+                    params={"status": status_id, "count": 30, "page": page},
                 )
                 r.raise_for_status()
                 data = r.json()
