@@ -151,7 +151,7 @@ def build_candidate_row(
     stage_ids: set[int],
     vac_map: dict[int, str],
     stage_map: dict[int, str],
-    rejection: str,
+    rejection_reasons: dict[int, int],  # vac_id → reason_id из links[]
     account_id: int,
 ) -> CandidateRow:
     experience = profile.get("experience") or []
@@ -175,7 +175,10 @@ def build_candidate_row(
         education="; ".join(edu_names[:2]),
         vacancies="; ".join(vac_map.get(v, str(v)) for v in vacancy_ids),
         stages="; ".join(stage_map.get(s, str(s)) for s in stage_ids),
-        rejection_reason=rejection,
+        rejection_reason=(
+            "; ".join(str(r) for r in rejection_reasons.values())
+            if rejection_reasons else ""
+        ),
         hf_link=f"https://huntflow.ru/accounts/{account_id}/applicants/{app_id}",
     )
 
@@ -275,9 +278,8 @@ def export(
     app_ids = list(applications)
     profiles = asyncio.run(fetch_profiles(token, account_id, app_ids))
 
-    rejections: dict[int, str] = {}
-    if not no_rejections:
-        rejections = asyncio.run(fetch_rejection_reasons(token, account_id, app_ids))
+    # Причины отказа уже в applications[aid].rejection_reasons (из links[])
+    # Отдельный fetch не нужен
 
     # ── Build rows ────────────────────────────────────────────────────────────
     rows = sorted(
@@ -289,7 +291,7 @@ def export(
                 stage_ids=applications[aid].stage_ids,
                 vac_map=vac_map,
                 stage_map=stage_map,
-                rejection=rejections.get(aid, ""),
+                rejection_reasons=applications[aid].rejection_reasons,
                 account_id=account_id,
             )
             for aid in app_ids

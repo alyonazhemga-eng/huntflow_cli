@@ -35,10 +35,14 @@ class Vacancy:
 
 @dataclass
 class Application:
-    """Один кандидат может быть привязан к нескольким вакансиям/этапам."""
+    """
+    Один кандидат может быть привязан к нескольким вакансиям и этапам.
+    rejection_reasons: {vacancy_id: rejection_reason_id} — берётся из links[].
+    """
     applicant_id: int
     vacancy_ids: set[int] = field(default_factory=set)
     stage_ids: set[int] = field(default_factory=set)
+    rejection_reasons: dict[int, int] = field(default_factory=dict)  # vac_id → reason_id
 
 
 @dataclass
@@ -51,5 +55,5 @@ class CandidateRow:
     education: str
     vacancies: str
     stages: str
-    rejection_reason: str
+    rejection_reason: str   # ID или пусто
     hf_link: str
