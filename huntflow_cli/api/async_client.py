@@ -42,13 +42,9 @@ async def _fetch_by_status(
     while True:
         async with sem:
             try:
-                params = {"status": status_id, "count": 5}
-                if page > 1:
-                    params["page"] = page
-
                 r = await client.get(
                     f"accounts/{account_id}/applicants",
-                    params=params,
+                    params={"status": status_id, "count": 100, "page": page},
                 )
                 r.raise_for_status()
                 data = r.json()
