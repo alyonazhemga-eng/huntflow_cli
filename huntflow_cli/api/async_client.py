@@ -43,7 +43,7 @@ async def _fetch_by_status(
         async with sem:
             try:
                 r = await client.get(
-                    f"/accounts/{account_id}/applicants",
+                    f"accounts/{account_id}/applicants",
                     params={"status": status_id, "count": 100, "page": page},
                 )
                 r.raise_for_status()
@@ -150,7 +150,7 @@ async def fetch_profiles(
     async def _one(client: httpx.AsyncClient, sem: asyncio.Semaphore, aid: int):
         async with sem:
             try:
-                r = await client.get(f"/accounts/{account_id}/applicants/{aid}")
+                r = await client.get(f"accounts/{account_id}/applicants/{aid}")
                 r.raise_for_status()
                 return aid, r.json()
             except Exception:
