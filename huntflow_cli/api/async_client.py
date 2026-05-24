@@ -42,14 +42,19 @@ async def _fetch_by_status(
     while True:
         async with sem:
             try:
+                params = {"status": status_id, "count": 5}
+                if page > 1:
+                    params["page"] = page
+
                 r = await client.get(
                     f"accounts/{account_id}/applicants",
-                    params={"status": status_id, "count": 100, "page": page},
+                    params=params,
                 )
                 r.raise_for_status()
                 data = r.json()
             except httpx.HTTPStatusError as e:
-                console.print(f"[dim red]HTTP {e.response.status_code} status={status_id} p={page}[/dim red]")
+                console.print(f"[dim red]HTTP {e.response.status_code} {e.request.url}[/dim red]")
+                console.print(f"[dim red]{e.response.text}[/dim red]")
                 break
             except Exception as e:
                 console.print(f"[dim red]Ошибка status={status_id} p={page}: {e}[/dim red]")
