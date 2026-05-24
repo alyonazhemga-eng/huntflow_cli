@@ -53,7 +53,9 @@ async def _fetch_by_status(
                 r.raise_for_status()
                 data = r.json()
             except httpx.HTTPStatusError as e:
-                console.print(f"[dim red]HTTP {e.response.status_code} {e.request.url}[/dim red]")
+                console.print(
+                    f"[dim red]HTTP {e.response.status_code} status={status_id} p={page} url={e.request.url}[/dim red]"
+                )
                 console.print(f"[dim red]{e.response.text}[/dim red]")
                 break
             except Exception as e:
