@@ -150,21 +150,46 @@ def build_candidate_row(
     stage_ids: set[int],
     vac_map: dict[int, str],
     stage_map: dict[int, str],
-    rejection_reasons: dict[int, int],  # vac_id → reason_id из links[]
+    rejection_reasons: dict[int, int],
     account_id: int,
+    resume_data: dict | None = None,   # новый параметр
 ) -> CandidateRow:
-    experience = profile.get("experience") or []
+    # Компания: сначала из резюме (опыт), затем из профиля
     company = ""
-    if experience:
-        current = next((e for e in experience if not e.get("until")), experience[0])
-        company = current.get("company", "")
+    if resume_data and "resume" in resume_data:
+        experience = resume_data["resume"].get("experience")
+        if experience:
+            # берём текущее или последнее место работы
+            current = next((e for e in experience if not e.get("date_to")), experience[0])
+            company = current.get("company", "")
+    if not company:
+        company = profile.get("company", "")
+    if not company:
+        # попытка извлечь из позиции (иногда там пишут компанию)
+        pos = profile.get("position", "")
+        if " at " in pos:
+            company = pos.split(" at ")[-1].strip()
+        elif "," in pos:
+            company = pos.split(",")[-1].strip()
 
-    edu = profile.get("education") or {}
-    edu_names: list[str] = []
-    for h in (edu.get("higher", []) if isinstance(edu, dict) else []):
-        n = h.get("name", "").strip()
-        if n:
-            edu_names.append(n)
+    # Образование: сначала из резюме, потом из профиля
+    edu_names = []
+    if resume_data and "resume" in resume_data:
+        edu_info = resume_data["resume"].get("education", {})
+        if isinstance(edu_info, dict):
+            for level in ("higher", "vocational", "elementary", "additional"):
+                for edu in edu_info.get(level, []):
+                    name = edu.get("name", "").strip()
+                    if name:
+                        edu_names.append(name)
+    if not edu_names:
+        # пробуем получить из профиля
+        edu = profile.get("education") or {}
+        if isinstance(edu, dict):
+            for h in edu.get("higher", []):
+                n = h.get("name", "").strip()
+                if n:
+                    edu_names.append(n)
 
     return CandidateRow(
         id=app_id,
@@ -178,8 +203,18 @@ def build_candidate_row(
             "; ".join(str(r) for r in rejection_reasons.values())
             if rejection_reasons else ""
         ),
-        hf_link=f"https://huntflow.ru/accounts/{account_id}/applicants/{app_id}",
+        # Рабочая ссылка с vacancy_id и status_id
+        hf_link=build_hf_link(account_id, vacancy_ids, stage_ids, app_id),
     )
+
+def build_hf_link(account_id: int, vacancy_ids: set[int], stage_ids: set[int], app_id: int) -> str:
+    """Формирует прямую ссылку на кандидата в интерфейсе Huntflow."""
+    vac_id = next(iter(vacancy_ids), "")
+    st_id = next(iter(stage_ids), "")
+    if vac_id and st_id:
+        return f"https://huntflow.ru/app/my/positivehr/vacancy/{vac_id}/filter/{st_id}/id/{app_id}"
+    # Запасной вариант (менее точный)
+    return f"https://huntflow.ru/accounts/{account_id}/applicants/{app_id}"
 
 
 # ─── Commands ─────────────────────────────────────────────────────────────────
@@ -291,6 +326,7 @@ def export(
                 stage_map=stage_map,
                 rejection_reasons=applications[aid].rejection_reasons,
                 account_id=account_id,
+                resume_data=applications[aid].resume_data,  # <-- добавляем
             )
             for aid in app_ids
         ],

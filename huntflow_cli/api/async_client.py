@@ -1,8 +1,10 @@
 """
-Финальная стратегия сбора кандидатов:
-- Используем search_by_cursor с фильтром по vacancy и status[].
-- Профили загружаем сразу и сохраняем в Application.profile.
-- Больше никаких отдельных вызовов fetch_profiles.
+Финальная версия async_client.py:
+- Использует search_by_cursor с фильтрацией по vacancy и status[].
+- Загружает профили кандидатов.
+- Дополнительно загружает первое резюме (externals) для получения компании и образования.
+- Сохраняет все данные в Application.
+- Семафор создается внутри event loop.
 """
 
 import asyncio
@@ -16,7 +18,7 @@ from huntflow_cli.models import Application, STAGE_MAP
 
 BASE_URL = "https://api.huntflow.ru/v2"
 COUNT = 50                     # кандидатов на страницу
-MAX_CONCURRENT_PROFILES = 10   # одновременных загрузок профилей
+MAX_CONCURRENT_PROFILES = 8    # одновременных загрузок профилей/резюме
 RETRY_DELAY_BASE = 2
 MAX_RETRIES = 3
 
@@ -65,35 +67,63 @@ async def _fetch_ids_for_vacancy_and_status(
     return ids
 
 
-async def _load_profiles_batch(
+async def _load_profiles_and_resumes_batch(
     client: httpx.AsyncClient,
     account_id: int,
     applicant_ids: list[int],
     semaphore: asyncio.Semaphore,
 ) -> dict[int, dict]:
-    """Параллельно загружает полные профили, используя переданный семафор."""
-    profiles = {}
+    """
+    Параллельно загружает полные профили и, если есть, первое резюме для каждого кандидата.
+    Возвращает словарь {applicant_id: {"profile": profile_dict, "resume": resume_dict_or_none}}.
+    """
+    results = {}
 
     async def _one(aid: int):
         async with semaphore:
+            # 1. Профиль
+            profile = None
             for attempt in range(MAX_RETRIES):
                 try:
                     r = await client.get(f"{BASE_URL}/accounts/{account_id}/applicants/{aid}")
                     r.raise_for_status()
-                    return aid, r.json()
+                    profile = r.json()
+                    break
                 except Exception:
                     if attempt == MAX_RETRIES - 1:
                         console.print(f"[red]Не загружен профиль {aid}[/red]")
-                        return aid, None
+                        return aid, None, None
                     await asyncio.sleep(RETRY_DELAY_BASE * (attempt + 1))
-        return aid, None
+            if not profile:
+                return aid, None, None
+
+            # 2. Резюме (берём первый external)
+            resume = None
+            externals = profile.get("external", [])
+            if externals:
+                ext_id = externals[0].get("id")
+                if ext_id:
+                    for attempt in range(MAX_RETRIES):
+                        try:
+                            r = await client.get(
+                                f"{BASE_URL}/accounts/{account_id}/applicants/{aid}/externals/{ext_id}"
+                            )
+                            r.raise_for_status()
+                            resume = r.json()
+                            break
+                        except Exception:
+                            if attempt == MAX_RETRIES - 1:
+                                console.print(f"[yellow]Не загружено резюме {aid}[/yellow]")
+                                break
+                            await asyncio.sleep(RETRY_DELAY_BASE * (attempt + 1))
+            return aid, profile, resume
 
     tasks = [_one(aid) for aid in applicant_ids]
     for coro in asyncio.as_completed(tasks):
-        aid, data = await coro
-        if data:
-            profiles[aid] = data
-    return profiles
+        aid, profile, resume = await coro
+        if profile:
+            results[aid] = {"profile": profile, "resume": resume}
+    return results
 
 
 async def collect_applications(
@@ -105,13 +135,12 @@ async def collect_applications(
 ) -> dict[int, Application]:
     """
     Основной сбор: для каждой пары (vacancy, status) получаем ID,
-    загружаем профили и формируем Application с заполненным профилем.
+    загружаем профили и резюме, формируем Application.
     """
     headers = {"Authorization": f"Bearer {token}"}
     result: dict[int, Application] = {}
 
     async with httpx.AsyncClient(headers=headers, timeout=30) as client:
-        # Семафор создаётся здесь, внутри event loop
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_PROFILES)
 
         # Сбор всех ID
@@ -146,13 +175,16 @@ async def collect_applications(
                 console.print("[yellow]Ни одного кандидата не найдено[/yellow]")
                 return result
 
-            console.print(f"Всего уникальных ID: {len(all_ids)}. Загружаем профили...")
+            console.print(f"Всего уникальных ID: {len(all_ids)}. Загружаем профили и резюме...")
 
-            # Загрузка профилей
-            profiles = await _load_profiles_batch(client, account_id, list(all_ids), semaphore)
+            # Загрузка профилей и резюме
+            profile_data = await _load_profiles_and_resumes_batch(client, account_id, list(all_ids), semaphore)
 
             # Формирование Application
-            for aid, profile in profiles.items():
+            for aid, data in profile_data.items():
+                profile = data["profile"]
+                resume = data["resume"]
+
                 matching_links = []
                 for lnk in profile.get("links", []):
                     if lnk.get("vacancy") in vacancy_ids and lnk.get("status") in status_ids:
@@ -161,7 +193,7 @@ async def collect_applications(
                 if not matching_links:
                     continue
 
-                app = Application(applicant_id=aid, profile=profile)
+                app = Application(applicant_id=aid, profile=profile, resume_data=resume)
                 for lnk in matching_links:
                     app.vacancy_ids.add(lnk["vacancy"])
                     app.stage_ids.add(lnk["status"])
@@ -178,18 +210,9 @@ async def collect_applications(
     return result
 
 
-# fetch_profiles больше не нужна, оставляем заглушку для совместимости
-async def fetch_profiles(
-    token: str,
-    account_id: int,
-    app_ids: list[int],
-) -> dict[int, dict]:
+# Заглушки для совместимости
+async def fetch_profiles(*args, **kwargs):
     return {}
 
-
-async def fetch_rejection_reasons(
-    token: str,
-    account_id: int,
-    app_ids: list[int],
-) -> dict[int, str]:
+async def fetch_rejection_reasons(*args, **kwargs):
     return {}

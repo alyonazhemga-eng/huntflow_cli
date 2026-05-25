@@ -50,6 +50,7 @@ def export(rows: list[CandidateRow], path: str) -> None:
             if col == 9 and val:          # ссылка в HF — кликабельная
                 c.hyperlink = val
                 c.font = _LNK_FONT
+                c.style = 'Hyperlink'
             else:
                 c.font = _TXT_FONT
 

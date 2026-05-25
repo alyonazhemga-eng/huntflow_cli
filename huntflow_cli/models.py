@@ -44,6 +44,7 @@ class Application:
     stage_ids: set[int] = field(default_factory=set)
     rejection_reasons: dict[int, int] = field(default_factory=dict)  # vac_id → reason_id
     profile: dict = field(default_factory=dict)
+    resume_data: dict | None = field(default_factory=dict)
 
 
 @dataclass
