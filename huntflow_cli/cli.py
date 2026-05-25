@@ -51,11 +51,12 @@ def pick_account(api: HFClient) -> dict:
 
 def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy]:
     """
-    Загружает вакансии и фильтрует по ключевым словам или ID.
-    Если все части после разбиения по запятой являются числами — работает как список ID.
-    Иначе — как поисковые подстроки.
+    Загружает ВСЕ вакансии аккаунта (открытые, закрытые, любые) и фильтрует:
+    - Если все элементы keyword после разбиения по запятой — целые числа → поиск по ID.
+      Найденные вакансии выводятся, ненайденные — предупреждение, работа продолжается.
+    - Иначе — поиск по подстроке в названии позиции (интерактивный выбор).
     """
-    with console.status("Загружаю вакансии..."):
+    with console.status("Загружаю вакансии (все статусы)..."):
         raw = api.vacancies(account_id)
 
     parts = [k.strip() for k in keyword.split(",") if k.strip()]
@@ -67,13 +68,20 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
     try:
         vac_ids = [int(p) for p in parts]
         # Режим поиска по ID
-        matched = [
-            Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
-            for v in raw if v["id"] in vac_ids
-        ]
+        matched = []
+        not_found = []
+        for vid in vac_ids:
+            vac = next((v for v in raw if v["id"] == vid), None)
+            if vac:
+                matched.append(Vacancy(id=vac["id"], position=vac.get("position", ""), state=vac.get("state", "")))
+            else:
+                not_found.append(str(vid))
+
         if not matched:
-            console.print(f"[red]Вакансии с ID {parts} не найдены[/red]")
+            console.print(f"[red]Ни одна из вакансий с ID {parts} не найдена[/red]")
             sys.exit(0)
+
+        # Вывод найденных
         t = Table(title=f"Найдено вакансий по ID: {len(matched)}")
         t.add_column("ID", style="dim", width=8)
         t.add_column("Название", min_width=32)
@@ -82,16 +90,20 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
             state = "[green]Открыта[/green]" if v.state == "OPEN" else "[dim]Закрыта[/dim]"
             t.add_row(str(v.id), v.position, state)
         console.print(t)
-        # Дополнительный выбор не требуется, берём все найденные ID
+
+        if not_found:
+            console.print(f"[yellow]⚠ Вакансии с ID {', '.join(not_found)} не найдены[/yellow]")
         return matched
+
     except ValueError:
-        # Не все части числа → работаем как с ключевыми словами
+        # Не все части числа → работаем как с ключевыми словами (без изменений)
         keywords = [p.lower() for p in parts]
         matched = [
             Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
             for v in raw
             if any(kw in v.get("position", "").lower() for kw in keywords)
         ]
+
         if not matched:
             console.print(f"[red]Вакансии с '{keyword}' не найдены[/red]")
             sys.exit(0)
