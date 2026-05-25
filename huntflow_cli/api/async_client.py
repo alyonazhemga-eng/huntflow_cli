@@ -1,9 +1,8 @@
 """
 Финальная стратегия сбора кандидатов:
-- Для каждой вакансии и каждого статуса запрашиваем кандидатов через search_by_cursor
-  с параметрами vacancy и status[].
-- Сразу собираем ID, затем параллельно загружаем профили для получения links.
-- Быстро, точно, без лишних запросов.
+- Используем search_by_cursor с фильтром по vacancy и status[].
+- Профили загружаем сразу и сохраняем в Application.profile.
+- Больше никаких отдельных вызовов fetch_profiles.
 """
 
 import asyncio
@@ -22,7 +21,6 @@ RETRY_DELAY_BASE = 2
 MAX_RETRIES = 3
 
 console = Console()
-_profile_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PROFILES)
 
 
 async def _fetch_ids_for_vacancy_and_status(
@@ -31,10 +29,7 @@ async def _fetch_ids_for_vacancy_and_status(
     vacancy_id: int,
     status_id: int,
 ) -> list[int]:
-    """
-    Возвращает applicant_id для заданной вакансии и статуса.
-    Использует search_by_cursor.
-    """
+    """Возвращает applicant_id для заданной вакансии и статуса."""
     ids = []
     cursor = None
     url = f"{BASE_URL}/accounts/{account_id}/applicants/search_by_cursor"
@@ -42,20 +37,11 @@ async def _fetch_ids_for_vacancy_and_status(
     while True:
         params = {
             "vacancy": vacancy_id,
-            "status[]": status_id,   # httpx преобразует список в несколько параметров?
-                                     # Лучше передать список явно.
+            "status": [status_id],   # httpx преобразует список в status[]=...
             "count": COUNT,
         }
-        # httpx ожидает для параметров списка статус вида status=[154972],
-        # а нам нужен status[]=154972. Придётся формировать URL вручную.
-        # Но проще использовать готовый способ: передать status как список,
-        # httpx сам создаст несколько параметров с именем status[].
         if cursor:
             params["next_page_cursor"] = cursor
-
-        # Способ передачи массива через params: передаём список
-        # httpx автоматически превратит его в status[]=154972&status[]=154967
-        params["status"] = [status_id]   # список из одного элемента
 
         try:
             r = await client.get(url, params=params)
@@ -74,21 +60,22 @@ async def _fetch_ids_for_vacancy_and_status(
         if not next_cursor or not data.get("items"):
             break
         cursor = next_cursor
-        await asyncio.sleep(0.1)  # маленькая пауза
+        await asyncio.sleep(0.1)  # небольшая пауза
 
     return ids
 
 
-async def _load_full_profiles(
+async def _load_profiles_batch(
     client: httpx.AsyncClient,
     account_id: int,
     applicant_ids: list[int],
+    semaphore: asyncio.Semaphore,
 ) -> dict[int, dict]:
-    """Параллельно загружает полные профили."""
+    """Параллельно загружает полные профили, используя переданный семафор."""
     profiles = {}
 
     async def _one(aid: int):
-        async with _profile_semaphore:
+        async with semaphore:
             for attempt in range(MAX_RETRIES):
                 try:
                     r = await client.get(f"{BASE_URL}/accounts/{account_id}/applicants/{aid}")
@@ -117,19 +104,20 @@ async def collect_applications(
     limit: Optional[int] = None,
 ) -> dict[int, Application]:
     """
-    Основной сбор:
-    - Для каждой пары (vacancy, status) получаем ID через search_by_cursor.
-    - Затем загружаем профили и формируем Application.
+    Основной сбор: для каждой пары (vacancy, status) получаем ID,
+    загружаем профили и формируем Application с заполненным профилем.
     """
     headers = {"Authorization": f"Bearer {token}"}
     result: dict[int, Application] = {}
 
     async with httpx.AsyncClient(headers=headers, timeout=30) as client:
+        # Семафор создаётся здесь, внутри event loop
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_PROFILES)
+
         # Сбор всех ID
         all_ids: set[int] = set()
-
-        # Прогресс-бар по парам вакансия/статус
         total_pairs = len(vacancy_ids) * len(status_ids)
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -148,25 +136,23 @@ async def collect_applications(
                         client, account_id, vac_id, st_id
                     )
                     all_ids.update(ids)
-
                     prog.advance(pair_task)
                     if ids:
                         console.print(f"  {stage_name}: найдено {len(ids)} кандидатов")
                     else:
                         console.print(f"  {stage_name}: нет кандидатов")
 
-            console.print(f"Всего уникальных ID: {len(all_ids)}. Загружаем профили...")
-
             if not all_ids:
                 console.print("[yellow]Ни одного кандидата не найдено[/yellow]")
                 return result
 
+            console.print(f"Всего уникальных ID: {len(all_ids)}. Загружаем профили...")
+
             # Загрузка профилей
-            profiles = await _load_full_profiles(client, account_id, list(all_ids))
+            profiles = await _load_profiles_batch(client, account_id, list(all_ids), semaphore)
 
             # Формирование Application
             for aid, profile in profiles.items():
-                app_id = aid
                 matching_links = []
                 for lnk in profile.get("links", []):
                     if lnk.get("vacancy") in vacancy_ids and lnk.get("status") in status_ids:
@@ -175,13 +161,14 @@ async def collect_applications(
                 if not matching_links:
                     continue
 
-                if app_id not in result:
-                    result[app_id] = Application(applicant_id=app_id)
+                app = Application(applicant_id=aid, profile=profile)
                 for lnk in matching_links:
-                    result[app_id].vacancy_ids.add(lnk["vacancy"])
-                    result[app_id].stage_ids.add(lnk["status"])
+                    app.vacancy_ids.add(lnk["vacancy"])
+                    app.stage_ids.add(lnk["status"])
                     if lnk.get("rejection_reason"):
-                        result[app_id].rejection_reasons[lnk["vacancy"]] = lnk["rejection_reason"]
+                        app.rejection_reasons[lnk["vacancy"]] = lnk["rejection_reason"]
+
+                result[aid] = app
 
                 if limit and len(result) >= limit:
                     break
@@ -191,20 +178,13 @@ async def collect_applications(
     return result
 
 
+# fetch_profiles больше не нужна, оставляем заглушку для совместимости
 async def fetch_profiles(
     token: str,
     account_id: int,
     app_ids: list[int],
 ) -> dict[int, dict]:
-    """Совместимость: профили уже загружены, но если нужны дополнительные поля."""
-    return await _load_full_profiles(
-        httpx.AsyncClient(
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=30,
-        ),
-        account_id,
-        app_ids,
-    )
+    return {}
 
 
 async def fetch_rejection_reasons(

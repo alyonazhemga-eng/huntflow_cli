@@ -22,7 +22,6 @@ from huntflow_cli import auth
 from huntflow_cli.export import export as to_excel
 from huntflow_cli.api.async_client import (
     collect_applications,
-    fetch_profiles,
     fetch_rejection_reasons,
 )
 from huntflow_cli.api.sync_client import HFClient
@@ -276,7 +275,6 @@ def export(
 
     # ── Fetch profiles & rejections ───────────────────────────────────────────
     app_ids = list(applications)
-    profiles = asyncio.run(fetch_profiles(token, account_id, app_ids))
 
     # Причины отказа уже в applications[aid].rejection_reasons (из links[])
     # Отдельный fetch не нужен
@@ -286,7 +284,7 @@ def export(
         [
             build_candidate_row(
                 app_id=aid,
-                profile=profiles.get(aid, {}),
+                profile=applications[aid].profile,
                 vacancy_ids=applications[aid].vacancy_ids,
                 stage_ids=applications[aid].stage_ids,
                 vac_map=vac_map,
