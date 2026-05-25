@@ -63,12 +63,24 @@ async def _fetch_pages_for_status(
     status_id: int,
     total_pages: int,
 ) -> list[dict]:
-    """Последовательная загрузка страниц 2..total_pages."""
     items = []
-    for page in range(2, total_pages + 1):
-        page_items = await _fetch_page_with_retry(client, account_id, status_id, page)
-        items.extend(page_items)
-        await asyncio.sleep(0.3)  # щадящий интервал
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        transient=False,
+    ) as page_prog:
+        page_task = page_prog.add_task(
+            f"Страницы статуса {status_id}", total=total_pages - 1
+        )
+        for page in range(2, total_pages + 1):
+            page_items = await _fetch_page_with_retry(client, account_id, status_id, page)
+            items.extend(page_items)
+            page_prog.advance(page_task)
+            if page % 50 == 0 or page == total_pages:
+                console.print(f"[dim]  …страница {page}/{total_pages} загружена[/dim]")
+            await asyncio.sleep(0.3)
     return items
 
 
