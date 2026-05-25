@@ -1,10 +1,9 @@
 """
-Финальная версия async_client.py:
-- Использует search_by_cursor с фильтрацией по vacancy и status[].
-- Загружает профили кандидатов.
-- Дополнительно загружает первое резюме (externals) для получения компании и образования.
-- Сохраняет все данные в Application.
-- Семафор создается внутри event loop.
+Финальная стратегия:
+- search_by_cursor с фильтром по vacancy и status[].
+- Загрузка профилей и первого резюме для каждого кандидата.
+- Сохранение всего в Application.profile и Application.resume_data.
+- Визуализация прогресса на всех долгих этапах.
 """
 
 import asyncio
@@ -39,7 +38,7 @@ async def _fetch_ids_for_vacancy_and_status(
     while True:
         params = {
             "vacancy": vacancy_id,
-            "status": [status_id],   # httpx преобразует список в status[]=...
+            "status": [status_id],
             "count": COUNT,
         }
         if cursor:
@@ -62,7 +61,7 @@ async def _fetch_ids_for_vacancy_and_status(
         if not next_cursor or not data.get("items"):
             break
         cursor = next_cursor
-        await asyncio.sleep(0.1)  # небольшая пауза
+        await asyncio.sleep(0.1)
 
     return ids
 
@@ -72,10 +71,12 @@ async def _load_profiles_and_resumes_batch(
     account_id: int,
     applicant_ids: list[int],
     semaphore: asyncio.Semaphore,
+    progress: Progress,
+    overall_task,
 ) -> dict[int, dict]:
     """
-    Параллельно загружает полные профили и, если есть, первое резюме для каждого кандидата.
-    Возвращает словарь {applicant_id: {"profile": profile_dict, "resume": resume_dict_or_none}}.
+    Параллельная загрузка профилей и первого резюме.
+    Возвращает словарь {aid: {"profile": ..., "resume": ...}}.
     """
     results = {}
 
@@ -97,7 +98,7 @@ async def _load_profiles_and_resumes_batch(
             if not profile:
                 return aid, None, None
 
-            # 2. Резюме (берём первый external)
+            # 2. Резюме (первое external)
             resume = None
             externals = profile.get("external", [])
             if externals:
@@ -119,10 +120,16 @@ async def _load_profiles_and_resumes_batch(
             return aid, profile, resume
 
     tasks = [_one(aid) for aid in applicant_ids]
+    completed = 0
+    total = len(tasks)
     for coro in asyncio.as_completed(tasks):
         aid, profile, resume = await coro
         if profile:
             results[aid] = {"profile": profile, "resume": resume}
+        completed += 1
+        progress.update(overall_task, description=f"Загружено профилей/резюме: {completed}/{total}")
+        progress.advance(overall_task)
+
     return results
 
 
@@ -134,8 +141,10 @@ async def collect_applications(
     limit: Optional[int] = None,
 ) -> dict[int, Application]:
     """
-    Основной сбор: для каждой пары (vacancy, status) получаем ID,
-    загружаем профили и резюме, формируем Application.
+    Основной сбор:
+    - Для каждой пары (vacancy, status) получаем ID.
+    - Затем загружаем профили и резюме.
+    - Возвращает словарь Application с заполненными profile и resume_data.
     """
     headers = {"Authorization": f"Bearer {token}"}
     result: dict[int, Application] = {}
@@ -143,7 +152,6 @@ async def collect_applications(
     async with httpx.AsyncClient(headers=headers, timeout=30) as client:
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_PROFILES)
 
-        # Сбор всех ID
         all_ids: set[int] = set()
         total_pairs = len(vacancy_ids) * len(status_ids)
 
@@ -153,19 +161,20 @@ async def collect_applications(
             BarColumn(),
             TaskProgressColumn(),
             console=console,
-        ) as prog:
-            pair_task = prog.add_task("Сбор ID кандидатов по этапам", total=total_pairs)
+        ) as progress:
+            # Этап 1: сбор ID
+            pair_task = progress.add_task("Сбор ID кандидатов по этапам", total=total_pairs)
 
             for vac_id in vacancy_ids:
                 for st_id in status_ids:
                     stage_name = STAGE_MAP.get(st_id, str(st_id))
-                    prog.update(pair_task, description=f"Вакансия {vac_id}, этап {stage_name}")
+                    progress.update(pair_task, description=f"Вакансия {vac_id}, этап {stage_name}")
 
                     ids = await _fetch_ids_for_vacancy_and_status(
                         client, account_id, vac_id, st_id
                     )
                     all_ids.update(ids)
-                    prog.advance(pair_task)
+                    progress.advance(pair_task)
                     if ids:
                         console.print(f"  {stage_name}: найдено {len(ids)} кандидатов")
                     else:
@@ -177,8 +186,11 @@ async def collect_applications(
 
             console.print(f"Всего уникальных ID: {len(all_ids)}. Загружаем профили и резюме...")
 
-            # Загрузка профилей и резюме
-            profile_data = await _load_profiles_and_resumes_batch(client, account_id, list(all_ids), semaphore)
+            # Этап 2: загрузка профилей и резюме
+            profile_task = progress.add_task("Загрузка профилей/резюме", total=len(all_ids))
+            profile_data = await _load_profiles_and_resumes_batch(
+                client, account_id, list(all_ids), semaphore, progress, profile_task
+            )
 
             # Формирование Application
             for aid, data in profile_data.items():

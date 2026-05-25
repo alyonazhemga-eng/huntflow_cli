@@ -1,10 +1,5 @@
 """
 huntflow-cli — точка входа Click.
-
-Команды:
-  huntflow export      — основная выгрузка кандидатов в Excel
-  huntflow list-stages — показать этапы воронки
-  huntflow logout      — удалить токен из Keychain
 """
 
 import asyncio
@@ -22,6 +17,7 @@ from huntflow_cli import auth
 from huntflow_cli.export import export as to_excel
 from huntflow_cli.api.async_client import (
     collect_applications,
+    fetch_profiles,
     fetch_rejection_reasons,
 )
 from huntflow_cli.api.sync_client import HFClient
@@ -29,16 +25,9 @@ from huntflow_cli.models import CandidateRow, Stage, Vacancy, STAGE_MAP
 
 console = Console()
 
-
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def pick_account(api: HFClient) -> dict:
-    """
-    Выбор аккаунта (организации) в Huntflow.
-    Большинство пользователей имеют один — выбор происходит автоматически.
-    Если аккаунтов несколько (например, у агентств или при нескольких юрлицах),
-    предлагается список.
-    """
     accounts = api.accounts()
     if not accounts:
         console.print("[red]Аккаунты не найдены[/red]")
@@ -61,42 +50,71 @@ def pick_account(api: HFClient) -> dict:
 
 
 def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy]:
+    """
+    Загружает вакансии и фильтрует по ключевым словам или ID.
+    Если все части после разбиения по запятой являются числами — работает как список ID.
+    Иначе — как поисковые подстроки.
+    """
     with console.status("Загружаю вакансии..."):
         raw = api.vacancies(account_id)
 
-    # Поддержка нескольких ключевых слов через запятую
-    keywords = [k.strip().lower() for k in keyword.split(",") if k.strip()]
-
-    matched = [
-        Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
-        for v in raw
-        if any(kw in v.get("position", "").lower() for kw in keywords)
-    ]
-
-    if not matched:
-        console.print(f"[red]Вакансии с '{keyword}' не найдены[/red]")
+    parts = [k.strip() for k in keyword.split(",") if k.strip()]
+    if not parts:
+        console.print("[red]Не заданы критерии поиска вакансий[/red]")
         sys.exit(0)
 
-    t = Table(title=f"Найдено вакансий: {len(matched)}")
-    t.add_column("#", style="cyan", width=4)
-    t.add_column("ID", style="dim", width=8)
-    t.add_column("Название", min_width=32)
-    t.add_column("Статус", width=12)
-    for i, v in enumerate(matched, 1):
-        state = "[green]Открыта[/green]" if v.state == "OPEN" else "[dim]Закрыта[/dim]"
-        t.add_row(str(i), str(v.id), v.position, state)
-    console.print(t)
-
-    choice = Prompt.ask("Вакансии (через запятую или 'все')", default="все")
-    if choice.lower() in ("все", "all", "*"):
-        return matched
-
+    # Проверяем, являются ли все части числами
     try:
-        indices = [int(x.strip()) - 1 for x in choice.split(",")]
-        return [matched[i] for i in indices if 0 <= i < len(matched)]
-    except ValueError:
-        console.print("[yellow]Некорректный ввод — беру все[/yellow]")
+        vac_ids = [int(p) for p in parts]
+        # Режим поиска по ID
+        matched = [
+            Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
+            for v in raw if v["id"] in vac_ids
+        ]
+        if not matched:
+            console.print(f"[red]Вакансии с ID {parts} не найдены[/red]")
+            sys.exit(0)
+        t = Table(title=f"Найдено вакансий по ID: {len(matched)}")
+        t.add_column("ID", style="dim", width=8)
+        t.add_column("Название", min_width=32)
+        t.add_column("Статус", width=12)
+        for v in matched:
+            state = "[green]Открыта[/green]" if v.state == "OPEN" else "[dim]Закрыта[/dim]"
+            t.add_row(str(v.id), v.position, state)
+        console.print(t)
+        # Дополнительный выбор не требуется, берём все найденные ID
         return matched
+    except ValueError:
+        # Не все части числа → работаем как с ключевыми словами
+        keywords = [p.lower() for p in parts]
+        matched = [
+            Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
+            for v in raw
+            if any(kw in v.get("position", "").lower() for kw in keywords)
+        ]
+        if not matched:
+            console.print(f"[red]Вакансии с '{keyword}' не найдены[/red]")
+            sys.exit(0)
+
+        t = Table(title=f"Найдено вакансий: {len(matched)}")
+        t.add_column("#", style="cyan", width=4)
+        t.add_column("ID", style="dim", width=8)
+        t.add_column("Название", min_width=32)
+        t.add_column("Статус", width=12)
+        for i, v in enumerate(matched, 1):
+            state = "[green]Открыта[/green]" if v.state == "OPEN" else "[dim]Закрыта[/dim]"
+            t.add_row(str(i), str(v.id), v.position, state)
+        console.print(t)
+
+        choice = Prompt.ask("Вакансии (через запятую или 'все')", default="все")
+        if choice.lower() in ("все", "all", "*"):
+            return matched
+        try:
+            indices = [int(x.strip()) - 1 for x in choice.split(",")]
+            return [matched[i] for i in indices if 0 <= i < len(matched)]
+        except ValueError:
+            console.print("[yellow]Некорректный ввод — беру все[/yellow]")
+            return matched
 
 
 def resolve_stages(
