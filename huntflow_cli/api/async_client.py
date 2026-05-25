@@ -1,14 +1,19 @@
 """
-Рабочая стратегия (проверена curl-тестами):
+Рабочая стратегия (подтверждена curl-тестами):
 
-  GET /applicants?status={status_id}&count=100&page=N  ← работает
-  GET /applicants?vacancy={id}                          ← 400
-  GET /applicants?vacancy={id}&status={id}             ← 400 (кроме 154972)
+  GET /applicants?status={id}&count=30&page=N  ← работает
+  GET /applicants?vacancy={id}                 ← 400 (параметр не поддерживается)
+  GET /applicants?vacancy_id={id}              ← игнорируется, возвращает всех 136K
 
 Алгоритм:
   1. Для каждого status_id — забрать всех кандидатов с этим статусом
   2. Для каждого кандидата проверить links[] — есть ли ссылка на нужную вакансию
   3. Дедуплицировать по applicant_id
+
+Критичное замечание по URL:
+  НЕ используем base_url в AsyncClient, чтобы избежать RFC 3986 резолвинга
+  (httpx с base_url без trailing slash роняет /v2 из пути).
+  Вместо этого строим полный URL через f"{BASE_URL}/...".
 """
 
 import asyncio
@@ -22,6 +27,7 @@ from huntflow_cli.models import Application
 
 BASE_URL = "https://api.huntflow.ru/v2"
 MAX_CONCURRENT = 3   # HF rate limit — не увеличивать
+COUNT = 30           # максимум, который принимает /applicants
 
 console = Console()
 
@@ -38,21 +44,23 @@ async def _fetch_by_status(
     """
     items: list[dict] = []
     page = 1
+    url = f"{BASE_URL}/accounts/{account_id}/applicants"   # полный URL
 
     while True:
         async with sem:
             try:
                 r = await client.get(
-                    f"accounts/{account_id}/applicants",
-                    params={"status": status_id, "count": 30, "page": page},
+                    url,
+                    params={"status": status_id, "count": COUNT, "page": page},
                 )
                 r.raise_for_status()
                 data = r.json()
             except httpx.HTTPStatusError as e:
                 console.print(
-                    f"[dim red]HTTP {e.response.status_code} status={status_id} p={page} url={e.request.url}[/dim red]"
+                    f"[dim red]HTTP {e.response.status_code} "
+                    f"status={status_id} p={page}[/dim red]"
                 )
-                console.print(f"[dim red]{e.response.text}[/dim red]")
+                console.print(f"[dim red]{e.response.text[:200]}[/dim red]")
                 break
             except Exception as e:
                 console.print(f"[dim red]Ошибка status={status_id} p={page}: {e}[/dim red]")
@@ -65,7 +73,6 @@ async def _fetch_by_status(
         if page >= total_pages or not batch:
             break
         page += 1
-        await asyncio.sleep(0.3)
 
     return status_id, items
 
@@ -78,16 +85,26 @@ async def collect_applications(
     limit: Optional[int] = None,
 ) -> dict[int, Application]:
     """
-    Собирает кандидатов:
-      - по каждому status_id через /applicants?status=...
-      - фильтрует по vacancy_ids через links[].vacancy
-      - дедуплицирует по applicant_id
+    Собирает кандидатов по каждому статусу, фильтрует по вакансиям локально.
+
+    Для каждого status_id:
+      - 193 кандидата на "Техническое собеседование" = 7 страниц → ~10 сек
+      - 13514 кандидатов на "Отказ" = 451 страница → ~3-5 мин
     """
     headers = {"Authorization": f"Bearer {token}"}
     vacancy_set = set(vacancy_ids)
     result: dict[int, Application] = {}
 
-    async with httpx.AsyncClient(headers=headers, base_url=BASE_URL, timeout=30) as client:
+    # Предупреждаем если будет долго
+    from huntflow_cli.models import STAGE_MAP
+    for sid in status_ids:
+        if sid == 154972:  # Отказ
+            console.print(
+                "[yellow]⚠ Этап 'Отказ' содержит ~13500 кандидатов по всей компании — "
+                "поиск займёт 3-5 минут[/yellow]"
+            )
+
+    async with httpx.AsyncClient(headers=headers, timeout=30) as client:
         sem = asyncio.Semaphore(MAX_CONCURRENT)
 
         with Progress(
@@ -101,9 +118,12 @@ async def collect_applications(
                 "Загружаю кандидатов по этапам...", total=len(status_ids)
             )
 
-            for coro in asyncio.as_completed(
-                [_fetch_by_status(client, sem, account_id, s) for s in status_ids]
-            ):
+            tasks_list = [
+                asyncio.create_task(_fetch_by_status(client, sem, account_id, s))
+                for s in status_ids
+            ]
+
+            for coro in asyncio.as_completed(tasks_list):
                 st_id, items = await coro
 
                 for item in items:
@@ -111,7 +131,7 @@ async def collect_applications(
                     if not app_id:
                         continue
 
-                    # Найти links, ведущие к нашим вакансиям
+                    # Найти links к нашим вакансиям с правильным статусом
                     matching_links = [
                         lnk for lnk in item.get("links", [])
                         if lnk.get("vacancy") in vacancy_set
@@ -129,10 +149,16 @@ async def collect_applications(
                         if lnk.get("rejection_reason"):
                             result[app_id].rejection_reasons[lnk["vacancy"]] = lnk["rejection_reason"]
 
+                stage_name = STAGE_MAP.get(st_id, str(st_id))
+                found = len(result)
+                prog.update(task, description=f"[green]{stage_name}[/green] → {found} найдено")
                 prog.advance(task)
 
-                if limit and len(result) >= limit:
+                if limit and found >= limit:
                     prog.update(task, description=f"[yellow]Лимит {limit} достигнут[/yellow]")
+                    for t in tasks_list:
+                        t.cancel()
+                    await asyncio.gather(*tasks_list, return_exceptions=True)
                     break
 
     if limit:
@@ -153,13 +179,13 @@ async def fetch_profiles(
     async def _one(client: httpx.AsyncClient, sem: asyncio.Semaphore, aid: int):
         async with sem:
             try:
-                r = await client.get(f"accounts/{account_id}/applicants/{aid}")
+                r = await client.get(f"{BASE_URL}/accounts/{account_id}/applicants/{aid}")
                 r.raise_for_status()
                 return aid, r.json()
             except Exception:
                 return aid, {}
 
-    async with httpx.AsyncClient(headers=headers, base_url=BASE_URL, timeout=30) as client:
+    async with httpx.AsyncClient(headers=headers, timeout=30) as client:
         sem = asyncio.Semaphore(MAX_CONCURRENT)
 
         with Progress(
