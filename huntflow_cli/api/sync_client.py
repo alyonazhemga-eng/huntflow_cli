@@ -30,18 +30,35 @@ class HFClient:
         return self._get("/accounts").get("items", [])
 
     def vacancies(self, account_id: int) -> list[dict]:
-        """Все вакансии аккаунта (с пагинацией)."""
-        out, page = [], 1
-        while True:
-            data = self._get(
-                f"/accounts/{account_id}/vacancies",
-                {"count": 30, "page": page},
-            )
-            items = data.get("items", [])
-            out.extend(items)
-            if len(out) >= data.get("total", 0) or not items:
-                break
-            page += 1
+        """
+        Возвращает ВСЕ вакансии аккаунта: открытые, закрытые, архивные.
+        Обходит отдельно каждый статус, чтобы гарантированно получить архивные.
+        """
+        out: list[dict] = []
+        seen_ids: set[int] = set()
+
+        for state in ("OPEN", "CLOSED", "ARCHIVED"):
+            page = 1
+            while True:
+                data = self._get(
+                    f"/accounts/{account_id}/vacancies",
+                    {"count": 30, "page": page, "state": state},
+                )
+                items = data.get("items", [])
+                if not items:
+                    break
+
+                for v in items:
+                    vid = v["id"]
+                    if vid not in seen_ids:
+                        seen_ids.add(vid)
+                        out.append(v)
+
+                # Если количество полученных записей меньше запрошенного — последняя страница
+                if len(items) < 30:
+                    break
+                page += 1
+
         return out
 
     def pipeline_stages(self, account_id: int) -> list[dict]:
