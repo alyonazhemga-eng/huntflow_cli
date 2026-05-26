@@ -1,5 +1,10 @@
 """
 huntflow-cli — точка входа Click.
+
+Команды:
+  huntflow export      — основная выгрузка кандидатов в Excel
+  huntflow list-stages — показать этапы воронки
+  huntflow logout      — удалить токен из Keychain
 """
 
 import asyncio
@@ -25,7 +30,8 @@ from huntflow_cli.models import CandidateRow, Stage, Vacancy, STAGE_MAP
 
 console = Console()
 
-# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+# ─── Helpers ──────────────────────────────────────────────────────────────
 
 def pick_account(api: HFClient) -> dict:
     accounts = api.accounts()
@@ -49,19 +55,26 @@ def pick_account(api: HFClient) -> dict:
     return accounts[max(0, min(idx, len(accounts) - 1))]
 
 
-def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy]:
+def pick_vacancies(
+    api: HFClient,
+    account_id: int,
+    keyword: str,
+    vacancy_states: Optional[list[str]] = None,
+) -> list[Vacancy]:
     """
-    Загружает вакансии и фильтрует по ключевым словам или ID.
-    Если все части после разбиения по запятой являются числами — получаем каждую вакансию
-    через отдельный запрос get_vacancy (находит даже архивные).
-    Иначе — поиск по подстроке в названии позиции (интерактивный выбор).
+    Выбирает вакансии по ключевым словам или точным ID.
+
+    - Если все значения в keyword являются числами → запрашивает каждую
+      вакансию через get_vacancy (находит даже архивные).
+    - Иначе — поиск по подстроке в названии, используя переданные states
+      (по умолчанию OPEN и CLOSED, без HOLD/ARCHIVED).
     """
     parts = [k.strip() for k in keyword.split(",") if k.strip()]
     if not parts:
         console.print("[red]Не заданы критерии поиска вакансий[/red]")
         sys.exit(0)
 
-    # Проверяем, являются ли все части числами
+    # Режим поиска по ID
     try:
         vac_ids = [int(p) for p in parts]
         # Режим поиска по ID: запрашиваем каждую вакансию отдельно
@@ -71,8 +84,11 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
             vac_data = api.get_vacancy(account_id, vid)
             if vac_data:
                 matched.append(
-                    Vacancy(id=vac_data["id"], position=vac_data.get("position", ""),
-                            state=vac_data.get("state", ""))
+                    Vacancy(
+                        id=vac_data["id"],
+                        position=vac_data.get("position", ""),
+                        state=vac_data.get("state", ""),
+                    )
                 )
             else:
                 not_found.append(str(vid))
@@ -96,9 +112,10 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
         return matched
 
     except ValueError:
-        # Режим поиска по ключевым словам (без изменений)
-        with console.status("Загружаю вакансии (открытые и закрытые)..."):
-            raw = api.vacancies(account_id)
+        # Режим поиска по ключевым словам
+        states_to_use = vacancy_states if vacancy_states else ["OPEN", "CLOSED"]
+        with console.status("Загружаю вакансии..."):
+            raw = api.vacancies(account_id, states=states_to_use, console=console)
 
         keywords = [p.lower() for p in parts]
         matched = [
@@ -176,6 +193,15 @@ def resolve_stages(
     return list(matched.values()), stage_map
 
 
+def build_hf_link(account_id: int, vacancy_ids: set[int], stage_ids: set[int], app_id: int) -> str:
+    """Прямая ссылка на карточку кандидата."""
+    vac_id = next(iter(vacancy_ids), "")
+    st_id = next(iter(stage_ids), "")
+    if vac_id and st_id:
+        return f"https://huntflow.ru/app/my/positivehr/vacancy/{vac_id}/filter/{st_id}/id/{app_id}"
+    return f"https://huntflow.ru/accounts/{account_id}/applicants/{app_id}"
+
+
 def build_candidate_row(
     app_id: int,
     profile: dict,
@@ -185,11 +211,16 @@ def build_candidate_row(
     stage_map: dict[int, str],
     rejection_reasons: dict[int, int],
     account_id: int,
-    resume_data: dict | None = None,   # новый параметр
+    resume_data: dict | None = None,
 ) -> CandidateRow:
-    # Компания: сначала из резюме (опыт), затем из профиля
+    """
+    Формирует строку для экспорта.
+    Данные компании и образования берутся в первую очередь из резюме,
+    если оно загружено. Иначе — из профиля.
+    """
+    # Компания
     company = ""
-    if resume_data and "resume" in resume_data:
+    if resume_data and isinstance(resume_data, dict) and "resume" in resume_data:
         experience = resume_data["resume"].get("experience")
         if experience:
             # берём текущее или последнее место работы
@@ -205,9 +236,9 @@ def build_candidate_row(
         elif "," in pos:
             company = pos.split(",")[-1].strip()
 
-    # Образование: сначала из резюме, потом из профиля
+    # Образование
     edu_names = []
-    if resume_data and "resume" in resume_data:
+    if resume_data and isinstance(resume_data, dict) and "resume" in resume_data:
         edu_info = resume_data["resume"].get("education", {})
         if isinstance(edu_info, dict):
             for level in ("higher", "vocational", "elementary", "additional"):
@@ -216,7 +247,6 @@ def build_candidate_row(
                     if name:
                         edu_names.append(name)
     if not edu_names:
-        # пробуем получить из профиля
         edu = profile.get("education") or {}
         if isinstance(edu, dict):
             for h in edu.get("higher", []):
@@ -236,21 +266,11 @@ def build_candidate_row(
             "; ".join(str(r) for r in rejection_reasons.values())
             if rejection_reasons else ""
         ),
-        # Рабочая ссылка с vacancy_id и status_id
         hf_link=build_hf_link(account_id, vacancy_ids, stage_ids, app_id),
     )
 
-def build_hf_link(account_id: int, vacancy_ids: set[int], stage_ids: set[int], app_id: int) -> str:
-    """Формирует прямую ссылку на кандидата в интерфейсе Huntflow."""
-    vac_id = next(iter(vacancy_ids), "")
-    st_id = next(iter(stage_ids), "")
-    if vac_id and st_id:
-        return f"https://huntflow.ru/app/my/positivehr/vacancy/{vac_id}/filter/{st_id}/id/{app_id}"
-    # Запасной вариант (менее точный)
-    return f"https://huntflow.ru/accounts/{account_id}/applicants/{app_id}"
 
-
-# ─── Commands ─────────────────────────────────────────────────────────────────
+# ─── Commands ─────────────────────────────────────────────────────────────
 
 @click.group()
 def cli():
@@ -262,39 +282,56 @@ def cli():
     "--vacancy", "-v",
     default="ML",
     show_default=True,
-    help="Ключевое слово для поиска вакансий (подстрока названия)",
+    help="Ключевое слово для поиска вакансий или ID через запятую (например, '3966529,3716880').",
 )
 @click.option(
     "--stages", "-s",
     default="Техническое интервью,Финал,Оффер",
     show_default=True,
-    help="Этапы через запятую (подстрока названия). Можно указать несколько.",
+    help="Этапы воронки через запятую (подстрока названия).",
 )
 @click.option(
     "--output", "-o",
     default=None,
-    help="Имя выходного .xlsx файла",
+    help="Имя выходного .xlsx файла (по умолчанию генерируется автоматически).",
 )
 @click.option(
     "--limit", "-l",
     default=None,
     type=int,
-    help="Лимит кандидатов (для тестирования, напр. --limit 10)",
+    help="Максимальное количество кандидатов (для тестов).",
+)
+@click.option(
+    "--state",
+    "vacancy_states",
+    multiple=True,
+    default=["OPEN", "CLOSED"],
+    show_default=True,
+    type=click.Choice(["OPEN", "CLOSED", "HOLD"], case_sensitive=False),
+    help="Состояния вакансий для поиска по ключевым словам. При поиске по ID игнорируется.",
 )
 @click.option(
     "--no-rejections",
     is_flag=True,
     default=False,
-    help="Не загружать причины отказа (быстрее при большом числе кандидатов)",
+    help="Не загружать причины отказа (быстрее).",
 )
 def export(
     vacancy: str,
     stages: str,
     output: Optional[str],
     limit: Optional[int],
+    vacancy_states: list[str],
     no_rejections: bool,
 ) -> None:
-    """Экспортировать кандидатов из Huntflow в Excel."""
+    """
+    Экспортировать кандидатов из Huntflow в Excel.
+
+    Примеры:
+      huntflow export -v "ML" -s "Отказ" --limit 10
+      huntflow export -v "3966529,4033392" -s "Отказ,Техническое собеседование"
+      huntflow export -v "ML" --state OPEN --state HOLD
+    """
 
     console.print(Panel.fit(
         "[bold blue]Huntflow CLI[/bold blue]  [dim]экспорт кандидатов[/dim]",
@@ -311,7 +348,7 @@ def export(
     account = pick_account(api)
     account_id: int = account["id"]
 
-    selected_vacs = pick_vacancies(api, account_id, vacancy)
+    selected_vacs = pick_vacancies(api, account_id, vacancy, list(vacancy_states))
     vac_map = {v.id: v.position for v in selected_vacs}
 
     stage_names = [s.strip() for s in stages.split(",") if s.strip()]
@@ -320,11 +357,7 @@ def export(
 
     console.rule()
 
-    # # ── Временная заглушка: функции сбора пока не реализованы ──────────────
-    # console.print("[yellow]⚡ Экспорт временно недоступен — требуется реализация асинхронных функций.[/yellow]")
-    # return
-
-    # ── Collect unique applicant IDs ──────────────────────────────────────────
+    # Сбор кандидатов (профили и резюме загружаются внутри)
     applications = asyncio.run(
         collect_applications(
             token=token,
@@ -341,32 +374,26 @@ def export(
 
     console.print(f"[green]✓ Уникальных кандидатов:[/green] {len(applications)}")
 
-    # ── Fetch profiles & rejections ───────────────────────────────────────────
-    app_ids = list(applications)
-
-    # Причины отказа уже в applications[aid].rejection_reasons (из links[])
-    # Отдельный fetch не нужен
-
-    # ── Build rows ────────────────────────────────────────────────────────────
+    # Формирование строк
     rows = sorted(
         [
             build_candidate_row(
                 app_id=aid,
-                profile=applications[aid].profile,
-                vacancy_ids=applications[aid].vacancy_ids,
-                stage_ids=applications[aid].stage_ids,
+                profile=app.profile,
+                vacancy_ids=app.vacancy_ids,
+                stage_ids=app.stage_ids,
                 vac_map=vac_map,
                 stage_map=stage_map,
-                rejection_reasons=applications[aid].rejection_reasons,
+                rejection_reasons=app.rejection_reasons,
                 account_id=account_id,
-                resume_data=applications[aid].resume_data,  # <-- добавляем
+                resume_data=app.resume_data,
             )
-            for aid in app_ids
+            for aid, app in applications.items()
         ],
         key=lambda r: (r.last_name, r.first_name),
     )
 
-    # ── Export ────────────────────────────────────────────────────────────────
+    # Экспорт в Excel
     if not output:
         ts = datetime.now().strftime("%Y%m%d_%H%M")
         kw = vacancy.replace(" ", "_")
@@ -382,7 +409,7 @@ def export(
 
 @cli.command("list-stages")
 def list_stages() -> None:
-    """Показать все этапы воронки найма (чтобы знать, как указывать в --stages)."""
+    """Показать все этапы воронки найма."""
     token = auth.get_token()
     api = HFClient(token)
     account = pick_account(api)
@@ -403,14 +430,13 @@ def list_stages() -> None:
     t.add_column("ID", style="dim", width=8)
     t.add_column("Название", min_width=30)
     t.add_column("Тип", style="dim", width=16)
-
     for s in rows:
         t.add_row(str(s.id), s.name, s.type or "—")
-
     console.print(t)
     console.print(
         '\n[dim]Используй подстроку названия в --stages, напр.: --stages "Техническое,Финальное,оффер"[/dim]'
     )
+
 
 @cli.command()
 def logout() -> None:
