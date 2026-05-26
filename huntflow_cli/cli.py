@@ -221,15 +221,15 @@ def build_candidate_row(
     # Компания
     company = ""
     if resume_data and isinstance(resume_data, dict) and "resume" in resume_data:
-        experience = resume_data["resume"].get("experience")
-        if experience:
-            # берём текущее или последнее место работы
-            current = next((e for e in experience if not e.get("date_to")), experience[0])
-            company = current.get("company", "")
+        resume_content = resume_data["resume"]
+        if resume_content and isinstance(resume_content, dict):
+            experience = resume_content.get("experience")
+            if experience:
+                current = next((e for e in experience if not e.get("date_to")), experience[0])
+                company = current.get("company", "")
     if not company:
         company = profile.get("company", "")
     if not company:
-        # попытка извлечь из позиции (иногда там пишут компанию)
         pos = profile.get("position", "")
         if " at " in pos:
             company = pos.split(" at ")[-1].strip()
@@ -239,13 +239,15 @@ def build_candidate_row(
     # Образование
     edu_names = []
     if resume_data and isinstance(resume_data, dict) and "resume" in resume_data:
-        edu_info = resume_data["resume"].get("education", {})
-        if isinstance(edu_info, dict):
-            for level in ("higher", "vocational", "elementary", "additional"):
-                for edu in edu_info.get(level, []):
-                    name = edu.get("name", "").strip()
-                    if name:
-                        edu_names.append(name)
+        resume_content = resume_data["resume"]
+        if resume_content and isinstance(resume_content, dict):
+            edu_info = resume_content.get("education", {})
+            if isinstance(edu_info, dict):
+                for level in ("higher", "vocational", "elementary", "additional"):
+                    for edu in edu_info.get(level, []):
+                        name = edu.get("name", "").strip()
+                        if name:
+                            edu_names.append(name)
     if not edu_names:
         edu = profile.get("education") or {}
         if isinstance(edu, dict):
@@ -277,18 +279,46 @@ def cli():
     """Huntflow CLI — экспорт кандидатов по этапам воронки."""
 
 
-@cli.command()
+@cli.command(
+    help="""
+Экспортировать кандидатов из Huntflow в Excel по заданным вакансиям и этапам.
+
+Поиск вакансий:
+  - Если все переданные значения в --vacancy являются числами, они считаются ID вакансий.
+    В этом режиме каждая вакансия запрашивается напрямую (включая архивные).
+  - Иначе значения воспринимаются как ключевые слова для поиска по названию позиции.
+    Можно указать несколько слов через запятую. По умолчанию поиск ведётся по
+    открытым и закрытым вакансиям. Используйте --state, чтобы включить другие статусы.
+
+Этапы:
+  - --stages принимает одну или несколько подстрок, разделённых запятыми.
+    Будут выбраны все этапы, в названии которых содержится любая из подстрок.
+    Регистр не учитывается. Рекомендуется сначала запустить list-stages, чтобы
+    увидеть точные названия.
+
+Сбор данных:
+  - Для каждой выбранной вакансии и каждого выбранного этапа собираются все кандидаты.
+  - Убираются дубликаты (один кандидат мог участвовать в нескольких вакансиях).
+  - Для каждого кандидата загружается полный профиль и, если доступно, первое резюме
+    (для получения сведений о последнем месте работы и образовании).
+
+Вывод:
+  - Формируется Excel-файл с колонками: ID, Фамилия, Имя, Компания, Образование,
+    Вакансии, Этапы, Причина отказа, Ссылка в HF.
+  - Ссылка ведёт непосредственно в карточку кандидата внутри воронки.
+    """
+)
 @click.option(
     "--vacancy", "-v",
     default="ML",
     show_default=True,
-    help="Ключевое слово для поиска вакансий или ID через запятую (например, '3966529,3716880').",
+    help="Ключевые слова или ID вакансий через запятую. Примеры: 'ML' или '3966529,4033392'.",
 )
 @click.option(
     "--stages", "-s",
     default="Техническое интервью,Финал,Оффер",
     show_default=True,
-    help="Этапы воронки через запятую (подстрока названия).",
+    help="Этапы воронки через запятую (подстроки названий).",
 )
 @click.option(
     "--output", "-o",
@@ -299,7 +329,7 @@ def cli():
     "--limit", "-l",
     default=None,
     type=int,
-    help="Максимальное количество кандидатов (для тестов).",
+    help="Ограничить количество кандидатов (удобно для тестов).",
 )
 @click.option(
     "--state",
@@ -314,7 +344,7 @@ def cli():
     "--no-rejections",
     is_flag=True,
     default=False,
-    help="Не загружать причины отказа (быстрее).",
+    help="Не загружать причины отказа (ускоряет выполнение).",
 )
 def export(
     vacancy: str,
