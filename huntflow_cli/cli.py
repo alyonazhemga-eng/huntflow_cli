@@ -51,14 +51,11 @@ def pick_account(api: HFClient) -> dict:
 
 def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy]:
     """
-    Загружает ВСЕ вакансии аккаунта (открытые, закрытые, любые) и фильтрует:
-    - Если все элементы keyword после разбиения по запятой — целые числа → поиск по ID.
-      Найденные вакансии выводятся, ненайденные — предупреждение, работа продолжается.
-    - Иначе — поиск по подстроке в названии позиции (интерактивный выбор).
+    Загружает вакансии и фильтрует по ключевым словам или ID.
+    Если все части после разбиения по запятой являются числами — получаем каждую вакансию
+    через отдельный запрос get_vacancy (находит даже архивные).
+    Иначе — поиск по подстроке в названии позиции (интерактивный выбор).
     """
-    with console.status("Загружаю вакансии (все статусы)..."):
-        raw = api.vacancies(account_id)
-
     parts = [k.strip() for k in keyword.split(",") if k.strip()]
     if not parts:
         console.print("[red]Не заданы критерии поиска вакансий[/red]")
@@ -67,13 +64,16 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
     # Проверяем, являются ли все части числами
     try:
         vac_ids = [int(p) for p in parts]
-        # Режим поиска по ID
+        # Режим поиска по ID: запрашиваем каждую вакансию отдельно
         matched = []
         not_found = []
         for vid in vac_ids:
-            vac = next((v for v in raw if v["id"] == vid), None)
-            if vac:
-                matched.append(Vacancy(id=vac["id"], position=vac.get("position", ""), state=vac.get("state", "")))
+            vac_data = api.get_vacancy(account_id, vid)
+            if vac_data:
+                matched.append(
+                    Vacancy(id=vac_data["id"], position=vac_data.get("position", ""),
+                            state=vac_data.get("state", ""))
+                )
             else:
                 not_found.append(str(vid))
 
@@ -96,7 +96,10 @@ def pick_vacancies(api: HFClient, account_id: int, keyword: str) -> list[Vacancy
         return matched
 
     except ValueError:
-        # Не все части числа → работаем как с ключевыми словами (без изменений)
+        # Режим поиска по ключевым словам (без изменений)
+        with console.status("Загружаю вакансии (открытые и закрытые)..."):
+            raw = api.vacancies(account_id)
+
         keywords = [p.lower() for p in parts]
         matched = [
             Vacancy(id=v["id"], position=v.get("position", ""), state=v.get("state", ""))
