@@ -307,40 +307,37 @@ def cli():
 @click.option(
     "--vacancy", "-v",
     default="ML",
-    show_default=True,
-    help="Ключевые слова или ID вакансий через запятую. Примеры: 'ML' или '3966529,4033392'.",
+    help="🔍 Ключевые слова или ID вакансий через запятую (пример: 'ML' или '3966529,4033392').",
 )
 @click.option(
     "--stages", "-s",
     default="Техническое интервью,Финал,Оффер",
-    show_default=True,
-    help="Этапы воронки через запятую (подстроки названий).",
+    help="📌 Этапы воронки через запятую (подстроки названий).",
 )
 @click.option(
     "--output", "-o",
     default=None,
-    help="Имя выходного .xlsx файла (по умолчанию генерируется автоматически).",
+    help="💾 Имя выходного .xlsx файла (по умолчанию генерируется автоматически).",
 )
 @click.option(
     "--limit", "-l",
     default=None,
     type=int,
-    help="Ограничить количество кандидатов (удобно для тестов).",
+    help="🧪 Ограничить количество кандидатов (удобно для тестов).",
 )
 @click.option(
     "--state",
     "vacancy_states",
     multiple=True,
     default=["OPEN", "CLOSED"],
-    show_default=True,
     type=click.Choice(["OPEN", "CLOSED", "HOLD"], case_sensitive=False),
-    help="Состояния вакансий для поиска по ключевым словам. При поиске по ID игнорируется.",
+    help="📂 Состояния вакансий для поиска по ключевым словам (при ID игнорируется).",
 )
 @click.option(
     "--no-rejections",
     is_flag=True,
     default=False,
-    help="Не загружать причины отказа (ускоряет выполнение).",
+    help="⚡ Не загружать причины отказа (быстрее).",
 )
 def export(
     vacancy: str,
