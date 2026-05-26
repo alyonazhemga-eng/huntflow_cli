@@ -213,12 +213,7 @@ def build_candidate_row(
     account_id: int,
     resume_data: dict | None = None,
 ) -> CandidateRow:
-    """
-    Формирует строку для экспорта.
-    Данные компании и образования берутся в первую очередь из резюме,
-    если оно загружено. Иначе — из профиля.
-    """
-    # Компания
+    # Компания: сначала из резюме (опыт), затем из профиля
     company = ""
     if resume_data and isinstance(resume_data, dict) and "resume" in resume_data:
         resume_content = resume_data["resume"]
@@ -230,13 +225,14 @@ def build_candidate_row(
     if not company:
         company = profile.get("company", "")
     if not company:
-        pos = profile.get("position", "")
-        if " at " in pos:
+        # попытка извлечь из позиции (иногда там пишут компанию)
+        pos = profile.get("position")
+        if pos and " at " in pos:
             company = pos.split(" at ")[-1].strip()
-        elif "," in pos:
+        elif pos and "," in pos:
             company = pos.split(",")[-1].strip()
 
-    # Образование
+    # Образование: сначала из резюме, потом из профиля
     edu_names = []
     if resume_data and isinstance(resume_data, dict) and "resume" in resume_data:
         resume_content = resume_data["resume"]
@@ -306,7 +302,7 @@ def cli():
   - Формируется Excel-файл с колонками: ID, Фамилия, Имя, Компания, Образование,
     Вакансии, Этапы, Причина отказа, Ссылка в HF.
   - Ссылка ведёт непосредственно в карточку кандидата внутри воронки.
-    """
+"""
 )
 @click.option(
     "--vacancy", "-v",
