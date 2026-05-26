@@ -254,8 +254,8 @@ def build_candidate_row(
 
     return CandidateRow(
         id=app_id,
-        last_name=profile.get("last_name", ""),
-        first_name=profile.get("first_name", ""),
+        last_name=profile.get("last_name") or "",
+        first_name=profile.get("first_name") or "",
         company=company,
         education="; ".join(edu_names[:2]),
         vacancies="; ".join(vac_map.get(v, str(v)) for v in vacancy_ids),
@@ -416,7 +416,7 @@ def export(
             )
             for aid, app in applications.items()
         ],
-        key=lambda r: (r.last_name, r.first_name),
+        key=lambda r: (r.last_name or "", r.first_name or ""),
     )
 
     # Экспорт в Excel
