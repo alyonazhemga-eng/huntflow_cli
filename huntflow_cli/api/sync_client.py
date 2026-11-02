@@ -95,3 +95,121 @@ class HFClient:
             ).get("items", [])
         except Exception:
             return []
+
+    def applicants_by_status(
+        self,
+        account_id: int,
+        status_id: int,
+        count: int = 30,
+    ) -> list[dict]:
+        """
+        Возвращает кандидатов, которые сейчас находятся на указанном этапе.
+
+        В ответе Huntflow links[].changed содержит время последнего перехода
+        по конкретной вакансии, а tags[].tag — ID назначенной метки.
+        """
+        out: list[dict] = []
+        seen_ids: set[int] = set()
+        page = 1
+
+        while True:
+            data = self._get(
+                f"/accounts/{account_id}/applicants",
+                params={"status": status_id, "count": count, "page": page},
+            )
+            items = data.get("items", [])
+            if not items:
+                break
+
+            for applicant in items:
+                applicant_id = applicant.get("id")
+                if applicant_id is None:
+                    continue
+                applicant_id = int(applicant_id)
+                if applicant_id not in seen_ids:
+                    seen_ids.add(applicant_id)
+                    out.append(applicant)
+
+            if len(items) < count:
+                break
+            page += 1
+
+        return out
+
+
+    def applicants_by_status_cursor(
+        self,
+        account_id: int,
+        status_id: int,
+        count: int = 100,
+        only_current_status: bool = False,
+    ) -> list[dict]:
+        """
+        Ищет кандидатов через официальный search_by_cursor.
+
+        При only_current_status=False API возвращает кандидатов, которые
+        когда-либо находились на этом этапе. Дату перехода затем проверяем
+        по links[].changed в полной карточке кандидата.
+        """
+        out: list[dict] = []
+        seen_ids: set[int] = set()
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+
+        while True:
+            params: dict = {
+                "status": [status_id],
+                "count": count,
+                "only_current_status": only_current_status,
+            }
+            if cursor:
+                params["next_page_cursor"] = cursor
+
+            data = self._get(
+                f"/accounts/{account_id}/applicants/search_by_cursor",
+                params=params,
+            )
+            items = data.get("items", [])
+            for applicant in items:
+                try:
+                    applicant_id = int(applicant["id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if applicant_id not in seen_ids:
+                    seen_ids.add(applicant_id)
+                    out.append(applicant)
+
+            next_cursor = data.get("next_page_cursor")
+            if not next_cursor or not items or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = str(next_cursor)
+
+        return out
+
+    def get_applicant(self, account_id: int, applicant_id: int) -> dict:
+        """Возвращает полную карточку кандидата, включая историю этапов и метки."""
+        return self._get(f"/accounts/{account_id}/applicants/{applicant_id}")
+
+    def account_tags(self, account_id: int) -> list[dict]:
+        """Возвращает справочник меток организации."""
+        return self._get(f"/accounts/{account_id}/tags").get("items", [])
+
+    def set_applicant_tags(
+        self,
+        account_id: int,
+        applicant_id: int,
+        tag_ids: list[int],
+    ) -> None:
+        """Устанавливает список меток кандидата через Huntflow API v2.
+
+        Маршрут /applicants/{id}/tags используется в работающих интеграциях,
+        но отдельно не описан в публичной справке Huntflow.
+        """
+        response = httpx.post(
+            f"{BASE_URL}/accounts/{account_id}/applicants/{applicant_id}/tags",
+            headers=self._headers,
+            json={"tags": sorted(set(tag_ids))},
+            timeout=30,
+        )
+        response.raise_for_status()

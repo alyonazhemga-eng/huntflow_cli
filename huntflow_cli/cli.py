@@ -3,6 +3,7 @@ huntflow-cli — точка входа Click.
 
 Команды:
   huntflow export      — основная выгрузка кандидатов в Excel
+  huntflow tag-hires   — назначить метку недавним вышедшим сотрудникам
   huntflow list-stages — показать этапы воронки
   huntflow logout      — удалить токен из Keychain
 """
@@ -10,6 +11,7 @@ huntflow-cli — точка входа Click.
 import asyncio
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import click
@@ -20,6 +22,8 @@ from rich.table import Table
 
 from huntflow_cli import auth
 from huntflow_cli.export import export as to_excel
+from huntflow_cli.hire_tagging import HireCandidate, find_recent_hires
+from huntflow_cli.hire_export import export_hire_ids, export_hire_xlsx
 from huntflow_cli.api.async_client import (
     collect_applications,
     fetch_profiles,
@@ -272,7 +276,7 @@ def build_candidate_row(
 
 @click.group()
 def cli():
-    """Huntflow CLI — экспорт кандидатов по этапам воронки."""
+    """Huntflow CLI — экспорт кандидатов и автоматизация меток сотрудников."""
 
 
 @cli.command(
@@ -465,3 +469,288 @@ def list_stages() -> None:
 def logout() -> None:
     """Удалить API токен из macOS Keychain."""
     auth.clear_token()
+
+@cli.command("tag-hires")
+@click.option(
+    "--tag-id",
+    required=False,
+    type=click.IntRange(min=1),
+    help="ID метки. Если не указан, CLI покажет список и попросит выбрать метку.",
+)
+@click.option(
+    "--stage-id",
+    default=154970,
+    show_default=True,
+    type=click.IntRange(min=1),
+    help="ID этапа «Вышел на работу».",
+)
+@click.option(
+    "--hours",
+    default=24.0,
+    show_default=True,
+    type=click.FloatRange(min=0.01),
+    help="Окно поиска в часах от момента запуска.",
+)
+@click.option(
+    "--output", "-o",
+    default=None,
+    help="Файл результата: .txt (ID) или .xlsx (таблица). По умолчанию создаётся .txt.",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Обработать не более N кандидатов (для тестового запуска).",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Только показать план; ничего не менять в Huntflow.",
+)
+@click.option(
+    "--yes", "assume_yes",
+    is_flag=True,
+    default=False,
+    help="Не спрашивать подтверждение перед назначением метки.",
+)
+@click.option(
+    "--current-only",
+    is_flag=True,
+    default=False,
+    help="Искать только кандидатов, которые сейчас находятся на указанном этапе.",
+)
+def tag_hires(
+    tag_id: Optional[int],
+    stage_id: int,
+    hours: float,
+    output: Optional[str],
+    limit: Optional[int],
+    dry_run: bool,
+    assume_yes: bool,
+    current_only: bool,
+) -> None:
+    """Найти недавние переходы на этап «Вышел на работу» и добавить выбранную метку."""
+    console.print(Panel.fit(
+        "[bold blue]Huntflow CLI[/bold blue]  [dim]метка новым сотрудникам[/dim]",
+        border_style="blue",
+    ))
+    if dry_run:
+        console.print("[yellow]Режим dry-run: изменения в Huntflow выполняться не будут[/yellow]")
+    if limit:
+        console.print(f"[yellow]Тестовый режим: будет обработано не более {limit} кандидатов[/yellow]")
+
+    token = auth.get_token()
+    api = HFClient(token)
+    account = pick_account(api)
+    account_id: int = account["id"]
+
+    stage_name = STAGE_MAP.get(stage_id, f"ID {stage_id}")
+    console.print(f"Этап: [cyan]{stage_name}[/cyan] (ID {stage_id})")
+    console.print(f"Окно поиска: последние [cyan]{hours:g} ч.[/cyan]")
+    if current_only:
+        console.print("[dim]Фильтр: кандидат сейчас находится на этом этапе[/dim]")
+    else:
+        console.print("[dim]Фильтр: кандидат когда-либо находился на этом этапе; дату перехода проверяем по истории[/dim]")
+
+    # 1. Поиск через официальный cursor endpoint. Он возвращает краткие
+    # записи, поэтому для links[].changed и tags[] дополнительно читаем профиль.
+    try:
+        with console.status("Ищу кандидатов по этапу в Huntflow..."):
+            search_items = api.applicants_by_status_cursor(
+                account_id,
+                stage_id,
+                only_current_status=current_only,
+            )
+    except Exception as exc:
+        console.print(f"[red]Не удалось выполнить поиск кандидатов: {exc}[/red]")
+        raise click.ClickException("Запрос поиска Huntflow завершился ошибкой") from exc
+
+    profiles: list[dict] = []
+    profile_errors: list[tuple[int, str]] = []
+    with console.status(f"Загружаю карточки кандидатов: 0/{len(search_items)}...") as status:
+        for index, item in enumerate(search_items, 1):
+            try:
+                applicant_id = int(item["id"])
+                profile = api.get_applicant(account_id, applicant_id)
+                if not isinstance(profile, dict):
+                    raise ValueError("API вернул некорректную карточку кандидата")
+                # В ответе поиска могут быть поля имени, которых нет в профиле.
+                profile.setdefault("id", applicant_id)
+                for field in ("first_name", "last_name", "middle_name"):
+                    if not profile.get(field) and item.get(field):
+                        profile[field] = item[field]
+                profiles.append(profile)
+            except Exception as exc:
+                try:
+                    failed_id = int(item.get("id", 0))
+                except (TypeError, ValueError):
+                    failed_id = 0
+                profile_errors.append((failed_id, str(exc)))
+            status.update(f"Загружаю карточки кандидатов: {index}/{len(search_items)}...")
+
+    recent_candidates = find_recent_hires(profiles, stage_id, hours=hours)
+    with_any_tags = [
+        candidate for candidate in recent_candidates
+        if candidate.tags_known and candidate.existing_tag_ids
+    ]
+    without_tags = [
+        candidate for candidate in recent_candidates
+        if candidate.tags_known and not candidate.existing_tag_ids
+    ]
+    unknown_tags = [candidate for candidate in recent_candidates if not candidate.tags_known]
+
+    # 2. Сначала показываем найденную выборку и распределение по наличию меток.
+    console.rule("Результат поиска")
+    search_summary = Table(show_header=False, box=None, padding=(0, 1))
+    search_summary.add_column("Показатель", style="dim")
+    search_summary.add_column("Количество", justify="right", style="bold")
+    search_summary.add_row("Найдено через search_by_cursor", str(len(search_items)))
+    search_summary.add_row(f"Переход на этап за последние {hours:g} ч.", f"[cyan]{len(recent_candidates)}[/cyan]")
+    search_summary.add_row("С существующими метками", f"[green]{len(with_any_tags)}[/green]")
+    search_summary.add_row("Без меток", str(len(without_tags)))
+    search_summary.add_row("Не удалось прочитать метки", f"[yellow]{len(unknown_tags)}[/yellow]")
+    search_summary.add_row("Не удалось загрузить карточки", f"[red]{len(profile_errors)}[/red]")
+    console.print(search_summary)
+
+    if profile_errors:
+        console.print("[yellow]Ошибки загрузки карточек (эти кандидаты не обрабатывались):[/yellow]")
+        for applicant_id, error in profile_errors:
+            console.print(f"  {applicant_id}: {error}")
+
+    if not recent_candidates:
+        console.print("[yellow]За выбранный период кандидаты не найдены. Изменений нет.[/yellow]")
+        return
+
+    # 3. После вывода статистики получаем каталог меток и предлагаем выбор.
+    try:
+        with console.status("Загружаю список меток организации..."):
+            available_tags = api.account_tags(account_id)
+    except Exception as exc:
+        console.print(f"[red]Не удалось загрузить список меток: {exc}[/red]")
+        raise click.ClickException("Не удалось получить справочник меток Huntflow") from exc
+
+    tag_by_id: dict[int, dict] = {}
+    for tag in available_tags:
+        try:
+            tag_by_id[int(tag["id"])] = tag
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    if not tag_by_id:
+        raise click.ClickException("В организации Huntflow нет доступных меток")
+
+    if tag_id is None:
+        tag_table = Table(title="Выберите метку для кандидатов")
+        tag_table.add_column("ID", style="cyan", width=10)
+        tag_table.add_column("Название", min_width=24)
+        for available_id, tag in sorted(
+            tag_by_id.items(), key=lambda pair: str(pair[1].get("name", "")).casefold()
+        ):
+            tag_table.add_row(str(available_id), str(tag.get("name") or "Без названия"))
+        console.print(tag_table)
+        tag_id = click.prompt(
+            "Введите ID метки, которую нужно добавить",
+            type=click.IntRange(min=1),
+        )
+
+    selected_tag = tag_by_id.get(tag_id)
+    if selected_tag is None:
+        raise click.ClickException(
+            f"Метка с ID {tag_id} отсутствует в справочнике меток этой организации"
+        )
+    selected_tag_name = str(selected_tag.get("name") or f"ID {tag_id}")
+
+    # 4. При выбранной метке пропускаем уже размеченных; прочие метки сохраняем.
+    already_has_selected_tag = [
+        candidate for candidate in recent_candidates
+        if candidate.tags_known and tag_id in candidate.existing_tag_ids
+    ]
+    cannot_safely_update = [candidate for candidate in recent_candidates if not candidate.tags_known]
+    eligible = [
+        candidate for candidate in recent_candidates
+        if candidate.tags_known and tag_id not in candidate.existing_tag_ids
+    ]
+    candidates_to_process = eligible[:limit] if limit else eligible
+
+    console.rule("Назначение метки")
+    console.print(f"Выбрана метка: [cyan]{selected_tag_name}[/cyan] (ID {tag_id})")
+    console.print(f"Уже имеют эту метку — пропуск: [yellow]{len(already_has_selected_tag)}[/yellow]")
+    console.print(f"Нужно добавить метку: [bold green]{len(eligible)}[/bold green]")
+    if cannot_safely_update:
+        console.print(
+            f"[yellow]Пропущено из-за неизвестного списка существующих меток: "
+            f"{len(cannot_safely_update)}[/yellow]"
+        )
+    if limit and len(eligible) > limit:
+        console.print(f"В этом запуске будет обработано: {len(candidates_to_process)} из {len(eligible)}")
+
+    if dry_run:
+        console.print(f"[bold]Кандидатов к назначению (dry-run): {len(candidates_to_process)}[/bold]")
+        return
+
+    if not candidates_to_process:
+        console.print("[yellow]Нет кандидатов, которым нужно добавить выбранную метку.[/yellow]")
+    elif not assume_yes and not click.confirm(
+        f"Добавить метку «{selected_tag_name}» {len(candidates_to_process)} кандидатам?",
+        default=False,
+    ):
+        console.print("[yellow]Операция отменена. Изменений в Huntflow нет.[/yellow]")
+        return
+
+    applied: list[HireCandidate] = []
+    failed: list[tuple[HireCandidate, str]] = []
+    for candidate in candidates_to_process:
+        # Endpoint POST /applicants/{id}/tags заменяет весь список. Поэтому
+        # объединяем текущие ID меток с выбранной, чтобы остальные сохранить.
+        full_tag_ids = sorted(set(candidate.existing_tag_ids) | {tag_id})
+        try:
+            api.set_applicant_tags(account_id, candidate.applicant_id, full_tag_ids)
+            applied.append(candidate)
+            full_name = f"{candidate.last_name} {candidate.first_name}".strip()
+            console.print(f"[green]✓[/green] {candidate.applicant_id} {full_name}")
+        except Exception as exc:
+            failed.append((candidate, str(exc)))
+            console.print(f"[red]✗ {candidate.applicant_id}: {exc}[/red]")
+
+    console.rule("Итог")
+    summary = Table(show_header=False, box=None, padding=(0, 1))
+    summary.add_column("Показатель", style="dim")
+    summary.add_column("Значение", justify="right", style="bold")
+    summary.add_row("Подходящих за период", str(len(recent_candidates)))
+    summary.add_row("Существовали любые метки", str(len(with_any_tags)))
+    summary.add_row("Без меток до обработки", str(len(without_tags)))
+    summary.add_row("Уже имели выбранную метку", str(len(already_has_selected_tag)))
+    summary.add_row("Успешно добавлена метка", f"[green]{len(applied)}[/green]")
+    summary.add_row("Ошибки назначения", f"[red]{len(failed)}[/red]")
+    summary.add_row("Неизвестные существующие метки", str(len(cannot_safely_update)))
+    summary.add_row("Ошибки загрузки карточек", str(len(profile_errors)))
+    console.print(summary)
+
+    if failed:
+        console.print("\n[yellow]Кандидаты с ошибками назначения:[/yellow]")
+        for candidate, error in failed:
+            console.print(f"  {candidate.applicant_id}: {error}")
+
+    if not output:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output = f"tagged_hires_{timestamp}.txt"
+    suffix = Path(output).suffix.lower()
+    if not suffix:
+        output += ".txt"
+        suffix = ".txt"
+    if suffix not in {".txt", ".xlsx"}:
+        raise click.BadParameter("Поддерживаются только форматы .txt и .xlsx", param_hint="--output")
+
+    try:
+        if suffix == ".xlsx":
+            export_hire_xlsx(applied, output)
+        else:
+            export_hire_ids(applied, output)
+    except Exception as exc:
+        console.print(f"[red]Не удалось сохранить файл {output}: {exc}[/red]")
+        raise click.ClickException("Ошибка экспорта результата") from exc
+
+    console.print(f"\n[green]Файл результата:[/green] [cyan]{output}[/cyan]")
+    console.print("[dim]В файл включены только кандидаты, которым выбранная метка успешно назначена в этом запуске.[/dim]")
+
