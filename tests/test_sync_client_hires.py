@@ -57,6 +57,46 @@ class HFClientHireTests(unittest.TestCase):
             "cursor-2",
         )
 
+
+    def test_applicants_by_status_respects_scan_limit_and_uses_full_list_endpoint(self):
+        page = {
+            "items": [
+                {"id": 1, "links": [], "tags": []},
+                {"id": 2, "links": [], "tags": []},
+                {"id": 3, "links": [], "tags": []},
+            ]
+        }
+        with patch.object(self.api, "_get", return_value=page) as get:
+            result = self.api.applicants_by_status(10, 154970, scan_limit=2)
+
+        self.assertEqual([item["id"] for item in result], [1, 2])
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.args[0], "/accounts/10/applicants")
+        self.assertEqual(
+            get.call_args.kwargs["params"],
+            {"status": 154970, "count": 2, "page": 1},
+        )
+
+    def test_applicants_by_status_cursor_respects_scan_limit(self):
+        page = {
+            "items": [{"id": 1}, {"id": 2}, {"id": 3}],
+            "next_page_cursor": "cursor-2",
+        }
+        with patch.object(self.api, "_get", return_value=page) as get:
+            result = self.api.applicants_by_status_cursor(
+                10, 154970, scan_limit=2
+            )
+
+        self.assertEqual([item["id"] for item in result], [1, 2])
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.kwargs["params"]["count"], 2)
+
+    def test_scan_limit_must_be_positive(self):
+        with self.assertRaises(ValueError):
+            self.api.applicants_by_status(10, 154970, scan_limit=0)
+        with self.assertRaises(ValueError):
+            self.api.applicants_by_status_cursor(10, 154970, scan_limit=0)
+
     def test_applicant_profile_and_tag_catalog_endpoints(self):
         with patch.object(self.api, "_get", side_effect=[{"id": 12}, {"items": [{"id": 7, "name": "Наш сотрудник"}]}]) as get:
             applicant = self.api.get_applicant(10, 12)

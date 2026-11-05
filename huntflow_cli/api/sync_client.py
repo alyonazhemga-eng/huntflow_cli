@@ -101,6 +101,7 @@ class HFClient:
         account_id: int,
         status_id: int,
         count: int = 30,
+        scan_limit: int | None = None,
     ) -> list[dict]:
         """
         Возвращает кандидатов, которые сейчас находятся на указанном этапе.
@@ -108,29 +109,35 @@ class HFClient:
         В ответе Huntflow links[].changed содержит время последнего перехода
         по конкретной вакансии, а tags[].tag — ID назначенной метки.
         """
+        if scan_limit is not None and scan_limit < 1:
+            raise ValueError("scan_limit должен быть больше нуля")
+
         out: list[dict] = []
         seen_ids: set[int] = set()
         page = 1
+        page_size = min(count, scan_limit) if scan_limit is not None else count
 
         while True:
             data = self._get(
                 f"/accounts/{account_id}/applicants",
-                params={"status": status_id, "count": count, "page": page},
+                params={"status": status_id, "count": page_size, "page": page},
             )
             items = data.get("items", [])
             if not items:
                 break
 
             for applicant in items:
-                applicant_id = applicant.get("id")
-                if applicant_id is None:
+                try:
+                    applicant_id = int(applicant["id"])
+                except (KeyError, TypeError, ValueError):
                     continue
-                applicant_id = int(applicant_id)
                 if applicant_id not in seen_ids:
                     seen_ids.add(applicant_id)
                     out.append(applicant)
+                    if scan_limit is not None and len(out) >= scan_limit:
+                        return out
 
-            if len(items) < count:
+            if len(items) < page_size:
                 break
             page += 1
 
@@ -143,6 +150,7 @@ class HFClient:
         status_id: int,
         count: int = 100,
         only_current_status: bool = False,
+        scan_limit: int | None = None,
     ) -> list[dict]:
         """
         Ищет кандидатов через официальный search_by_cursor.
@@ -151,15 +159,19 @@ class HFClient:
         когда-либо находились на этом этапе. Дату перехода затем проверяем
         по links[].changed в полной карточке кандидата.
         """
+        if scan_limit is not None and scan_limit < 1:
+            raise ValueError("scan_limit должен быть больше нуля")
+
         out: list[dict] = []
         seen_ids: set[int] = set()
         seen_cursors: set[str] = set()
         cursor: str | None = None
+        page_size = min(count, scan_limit) if scan_limit is not None else count
 
         while True:
             params: dict = {
                 "status": [status_id],
-                "count": count,
+                "count": page_size,
                 "only_current_status": only_current_status,
             }
             if cursor:
@@ -178,6 +190,8 @@ class HFClient:
                 if applicant_id not in seen_ids:
                     seen_ids.add(applicant_id)
                     out.append(applicant)
+                    if scan_limit is not None and len(out) >= scan_limit:
+                        return out
 
             next_cursor = data.get("next_page_cursor")
             if not next_cursor or not items or next_cursor in seen_cursors:

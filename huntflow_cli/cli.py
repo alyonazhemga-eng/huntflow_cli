@@ -10,6 +10,7 @@ huntflow-cli — точка входа Click.
 
 import asyncio
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -470,22 +471,82 @@ def logout() -> None:
     """Удалить API токен из macOS Keychain."""
     auth.clear_token()
 
-@cli.command("tag-hires")
+
+PROFILE_FETCH_BATCH_SIZE = 20
+
+
+def _fetch_applicant_profile(api: HFClient, account_id: int, item: dict) -> tuple[dict | None, tuple[int, str] | None]:
+    """Загружает одну полную карточку. Используется в пуле потоков."""
+    try:
+        applicant_id = int(item["id"])
+        profile = api.get_applicant(account_id, applicant_id)
+        if not isinstance(profile, dict):
+            raise ValueError("API вернул некорректную карточку кандидата")
+        profile.setdefault("id", applicant_id)
+        for field in ("first_name", "last_name", "middle_name"):
+            if not profile.get(field) and item.get(field):
+                profile[field] = item[field]
+        return profile, None
+    except Exception as exc:
+        try:
+            failed_id = int(item.get("id", 0))
+        except (TypeError, ValueError):
+            failed_id = 0
+        return None, (failed_id, str(exc))
+
+
+def _load_profiles_in_batches(
+    api: HFClient,
+    account_id: int,
+    applicants: list[dict],
+    console: Console,
+) -> tuple[list[dict], list[tuple[int, str]]]:
+    """Загружает полные карточки параллельно, партиями по 20 запросов."""
+    profiles: list[dict] = []
+    errors: list[tuple[int, str]] = []
+    total = len(applicants)
+    if not total:
+        return profiles, errors
+
+    with console.status(f"Загружаю карточки: 0/{total} (параллельно по {PROFILE_FETCH_BATCH_SIZE})...") as status:
+        with ThreadPoolExecutor(max_workers=PROFILE_FETCH_BATCH_SIZE) as executor:
+            processed = 0
+            for offset in range(0, total, PROFILE_FETCH_BATCH_SIZE):
+                batch = applicants[offset:offset + PROFILE_FETCH_BATCH_SIZE]
+                futures = [
+                    executor.submit(_fetch_applicant_profile, api, account_id, item)
+                    for item in batch
+                ]
+                for future in as_completed(futures):
+                    profile, error = future.result()
+                    if profile is not None:
+                        profiles.append(profile)
+                    if error is not None:
+                        errors.append(error)
+                    processed += 1
+                    status.update(
+                        f"Загружаю карточки: {processed}/{total} "
+                        f"(параллельно по {PROFILE_FETCH_BATCH_SIZE})..."
+                    )
+
+    return profiles, errors
+
+@cli.command("tag-hires", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
-    "--tag-id",
+    "--tag-id", "-t",
     required=False,
     type=click.IntRange(min=1),
     help="ID метки. Если не указан, CLI покажет список и попросит выбрать метку.",
 )
 @click.option(
-    "--stage-id",
+    "--stage-id", "-s",
     default=154970,
     show_default=True,
     type=click.IntRange(min=1),
     help="ID этапа «Вышел на работу».",
 )
 @click.option(
-    "--hours",
+    "--hours", "-H",
     default=24.0,
     show_default=True,
     type=click.FloatRange(min=0.01),
@@ -497,25 +558,31 @@ def logout() -> None:
     help="Файл результата: .txt (ID) или .xlsx (таблица). По умолчанию создаётся .txt.",
 )
 @click.option(
-    "--limit",
+    "--limit", "-l",
     type=click.IntRange(min=1),
     default=None,
-    help="Обработать не более N кандидатов (для тестового запуска).",
+    help="Максимум кандидатов, которым будет назначена метка. На поиск не влияет.",
 )
 @click.option(
-    "--dry-run",
+    "--scan-limit", "-n",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Проверить не более N кандидатов. Может сделать статистику неполной.",
+)
+@click.option(
+    "--dry-run", "-d",
     is_flag=True,
     default=False,
     help="Только показать план; ничего не менять в Huntflow.",
 )
 @click.option(
-    "--yes", "assume_yes",
+    "--yes", "-y", "assume_yes",
     is_flag=True,
     default=False,
     help="Не спрашивать подтверждение перед назначением метки.",
 )
 @click.option(
-    "--current-only",
+    "--current-only", "-c",
     is_flag=True,
     default=False,
     help="Искать только кандидатов, которые сейчас находятся на указанном этапе.",
@@ -526,6 +593,7 @@ def tag_hires(
     hours: float,
     output: Optional[str],
     limit: Optional[int],
+    scan_limit: Optional[int],
     dry_run: bool,
     assume_yes: bool,
     current_only: bool,
@@ -538,7 +606,15 @@ def tag_hires(
     if dry_run:
         console.print("[yellow]Режим dry-run: изменения в Huntflow выполняться не будут[/yellow]")
     if limit:
-        console.print(f"[yellow]Тестовый режим: будет обработано не более {limit} кандидатов[/yellow]")
+        console.print(
+            f"[yellow]Лимит назначения: не более {limit} кандидатов "
+            f"(на полноту поиска не влияет)[/yellow]"
+        )
+    if scan_limit:
+        console.print(
+            f"[yellow]Лимит поиска: будет проверено не более {scan_limit} кандидатов; "
+            f"статистика может быть неполной[/yellow]"
+        )
 
     token = auth.get_token()
     api = HFClient(token)
@@ -553,41 +629,36 @@ def tag_hires(
     else:
         console.print("[dim]Фильтр: кандидат когда-либо находился на этом этапе; дату перехода проверяем по истории[/dim]")
 
-    # 1. Поиск через официальный cursor endpoint. Он возвращает краткие
-    # записи, поэтому для links[].changed и tags[] дополнительно читаем профиль.
+    # 1. В current-only обычный список уже содержит links[].changed и tags[].tag,
+    # поэтому не нужно запрашивать отдельную карточку каждого кандидата.
+    # В историческом режиме cursor endpoint возвращает краткую выдачу —
+    # полные профили загружаем ограниченными параллельными партиями по 20.
     try:
-        with console.status("Ищу кандидатов по этапу в Huntflow..."):
-            search_items = api.applicants_by_status_cursor(
-                account_id,
-                stage_id,
-                only_current_status=current_only,
+        if current_only:
+            with console.status("Получаю кандидатов текущего этапа из GET /applicants..."):
+                search_items = api.applicants_by_status(
+                    account_id,
+                    stage_id,
+                    scan_limit=scan_limit,
+                )
+            profiles = search_items
+            profile_errors: list[tuple[int, str]] = []
+            search_source = "GET /applicants (фильтр status)"
+        else:
+            with console.status("Ищу кандидатов через search_by_cursor..."):
+                search_items = api.applicants_by_status_cursor(
+                    account_id,
+                    stage_id,
+                    only_current_status=False,
+                    scan_limit=scan_limit,
+                )
+            profiles, profile_errors = _load_profiles_in_batches(
+                api, account_id, search_items, console
             )
+            search_source = "GET /applicants/search_by_cursor"
     except Exception as exc:
         console.print(f"[red]Не удалось выполнить поиск кандидатов: {exc}[/red]")
         raise click.ClickException("Запрос поиска Huntflow завершился ошибкой") from exc
-
-    profiles: list[dict] = []
-    profile_errors: list[tuple[int, str]] = []
-    with console.status(f"Загружаю карточки кандидатов: 0/{len(search_items)}...") as status:
-        for index, item in enumerate(search_items, 1):
-            try:
-                applicant_id = int(item["id"])
-                profile = api.get_applicant(account_id, applicant_id)
-                if not isinstance(profile, dict):
-                    raise ValueError("API вернул некорректную карточку кандидата")
-                # В ответе поиска могут быть поля имени, которых нет в профиле.
-                profile.setdefault("id", applicant_id)
-                for field in ("first_name", "last_name", "middle_name"):
-                    if not profile.get(field) and item.get(field):
-                        profile[field] = item[field]
-                profiles.append(profile)
-            except Exception as exc:
-                try:
-                    failed_id = int(item.get("id", 0))
-                except (TypeError, ValueError):
-                    failed_id = 0
-                profile_errors.append((failed_id, str(exc)))
-            status.update(f"Загружаю карточки кандидатов: {index}/{len(search_items)}...")
 
     recent_candidates = find_recent_hires(profiles, stage_id, hours=hours)
     with_any_tags = [
@@ -605,7 +676,13 @@ def tag_hires(
     search_summary = Table(show_header=False, box=None, padding=(0, 1))
     search_summary.add_column("Показатель", style="dim")
     search_summary.add_column("Количество", justify="right", style="bold")
-    search_summary.add_row("Найдено через search_by_cursor", str(len(search_items)))
+    search_summary.add_row(f"Получено через {search_source}", str(len(search_items)))
+    search_summary.add_row("Проверено кандидатов", str(len(search_items)))
+    if scan_limit and len(search_items) >= scan_limit:
+        search_summary.add_row(
+            "Ограничение поиска",
+            f"[yellow]достигнут --scan-limit {scan_limit}; выборка может быть неполной[/yellow]",
+        )
     search_summary.add_row(f"Переход на этап за последние {hours:g} ч.", f"[cyan]{len(recent_candidates)}[/cyan]")
     search_summary.add_row("С существующими метками", f"[green]{len(with_any_tags)}[/green]")
     search_summary.add_row("Без меток", str(len(without_tags)))
@@ -725,6 +802,8 @@ def tag_hires(
     summary.add_row("Ошибки назначения", f"[red]{len(failed)}[/red]")
     summary.add_row("Неизвестные существующие метки", str(len(cannot_safely_update)))
     summary.add_row("Ошибки загрузки карточек", str(len(profile_errors)))
+    if scan_limit and len(search_items) >= scan_limit:
+        summary.add_row("Ограничение сканирования", f"--scan-limit {scan_limit}")
     console.print(summary)
 
     if failed:
