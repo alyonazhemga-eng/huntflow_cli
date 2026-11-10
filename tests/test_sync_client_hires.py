@@ -1,38 +1,14 @@
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from huntflow_cli.api.sync_client import HFClient
-
-
-class FakeResponse:
-    status_code = 200
-
-    def raise_for_status(self):
-        return None
 
 
 class HFClientHireTests(unittest.TestCase):
     def setUp(self):
         self.api = HFClient("test-token")
-
-    def test_applicants_by_status_paginates_and_deduplicates(self):
-        pages = [
-            {"items": [{"id": 1}, {"id": 2}]},
-            {"items": [{"id": 2}, {"id": 3}]},
-            {"items": []},
-        ]
-        with patch.object(self.api, "_get", side_effect=pages) as get:
-            result = self.api.applicants_by_status(10, 154970, count=2)
-
-        self.assertEqual([item["id"] for item in result], [1, 2, 3])
-        self.assertEqual(get.call_count, 3)
-        self.assertEqual(get.call_args_list[0].args[0], "/accounts/10/applicants")
-        self.assertEqual(
-            get.call_args_list[0].kwargs["params"],
-            {"status": 154970, "count": 2, "page": 1},
-        )
-        self.assertEqual(get.call_args_list[1].kwargs["params"]["page"], 2)
-
 
     def test_applicants_by_status_cursor_uses_official_endpoint_and_paginates(self):
         pages = [
@@ -58,24 +34,19 @@ class HFClientHireTests(unittest.TestCase):
         )
 
 
-    def test_applicants_by_status_respects_scan_limit_and_uses_full_list_endpoint(self):
-        page = {
-            "items": [
-                {"id": 1, "links": [], "tags": []},
-                {"id": 2, "links": [], "tags": []},
-                {"id": 3, "links": [], "tags": []},
-            ]
-        }
+    def test_applicants_by_status_cursor_passes_current_only_and_all_vacancy_ids(self):
+        page = {"items": [{"id": 99}], "next_page_cursor": None}
+        vacancy_ids = [501, 502, 503]
         with patch.object(self.api, "_get", return_value=page) as get:
-            result = self.api.applicants_by_status(10, 154970, scan_limit=2)
+            result = self.api.applicants_by_status_cursor(
+                10, 154970, only_current_status=True, vacancy_ids=vacancy_ids
+            )
 
-        self.assertEqual([item["id"] for item in result], [1, 2])
-        self.assertEqual(get.call_count, 1)
-        self.assertEqual(get.call_args.args[0], "/accounts/10/applicants")
-        self.assertEqual(
-            get.call_args.kwargs["params"],
-            {"status": 154970, "count": 2, "page": 1},
-        )
+        self.assertEqual([item["id"] for item in result], [99])
+        params = get.call_args.kwargs["params"]
+        self.assertEqual(params["status"], [154970])
+        self.assertIs(params["only_current_status"], True)
+        self.assertEqual(params["vacancy"], vacancy_ids)
 
     def test_applicants_by_status_cursor_respects_scan_limit(self):
         page = {
@@ -93,8 +64,6 @@ class HFClientHireTests(unittest.TestCase):
 
     def test_scan_limit_must_be_positive(self):
         with self.assertRaises(ValueError):
-            self.api.applicants_by_status(10, 154970, scan_limit=0)
-        with self.assertRaises(ValueError):
             self.api.applicants_by_status_cursor(10, 154970, scan_limit=0)
 
     def test_applicant_profile_and_tag_catalog_endpoints(self):
@@ -108,18 +77,48 @@ class HFClientHireTests(unittest.TestCase):
         self.assertEqual(get.call_args_list[1].args[0], "/accounts/10/tags")
 
     def test_set_applicant_tags_sends_unique_sorted_tag_ids(self):
-        with patch("huntflow_cli.api.sync_client.httpx.post", return_value=FakeResponse()) as post:
+        with patch.object(self.api, "_request_json") as request:
             self.api.set_applicant_tags(10, 123, [900, 700, 900])
 
-        self.assertEqual(
-            post.call_args.args[0],
-            "https://api.huntflow.ru/v2/accounts/10/applicants/123/tags",
+        request.assert_called_once_with(
+            "POST",
+            "/accounts/10/applicants/123/tags",
+            json={"tags": [700, 900]},
         )
-        self.assertEqual(post.call_args.kwargs["json"], {"tags": [700, 900]})
-        self.assertEqual(
-            post.call_args.kwargs["headers"],
-            {"Authorization": "Bearer test-token"},
+
+    def test_get_retries_rate_limit_and_honors_retry_after(self):
+        url = "https://api.huntflow.ru/v2/accounts/10/applicants/123"
+        rate_limited = httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            request=httpx.Request("GET", url),
         )
+        success = httpx.Response(
+            200,
+            json={"id": 123},
+            request=httpx.Request("GET", url),
+        )
+        with patch("huntflow_cli.api.sync_client.httpx.request", side_effect=[rate_limited, success]) as request, \
+             patch.object(self.api, "_wait_for_request_slot"):
+            result = self.api.get_applicant(10, 123)
+
+        self.assertEqual(result, {"id": 123})
+        self.assertEqual(request.call_count, 2)
+        self.assertGreater(self.api._cooldown_until, 0)
+
+    def test_get_error_includes_huntflow_response_body(self):
+        url = "https://api.huntflow.ru/v2/accounts/10/applicants"
+        bad_request = httpx.Response(
+            400,
+            json={"error": "invalid status filter"},
+            request=httpx.Request("GET", url),
+        )
+        with patch("huntflow_cli.api.sync_client.httpx.request", return_value=bad_request), \
+             patch.object(self.api, "_wait_for_request_slot"):
+            with self.assertRaises(httpx.HTTPStatusError) as raised:
+                self.api._get("/accounts/10/applicants")
+
+        self.assertIn("invalid status filter", str(raised.exception))
 
     def test_vacancies_fetches_requested_states(self):
         pages = [

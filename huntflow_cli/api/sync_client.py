@@ -3,26 +3,134 @@
 аккаунты, список вакансий (с фильтром по состояниям), получение одной вакансии.
 """
 
+import threading
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
 import httpx
 
 BASE_URL = "https://api.huntflow.ru/v2"
+MAX_HTTP_RETRIES = 5
+MIN_REQUEST_INTERVAL = 0.25  # Не более ~4 стартов запросов/с на экземпляр клиента
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 class HFClient:
     def __init__(self, token: str) -> None:
         self._headers = {"Authorization": f"Bearer {token}"}
+        # Один экземпляр HFClient используется несколькими потоками при загрузке
+        # карточек. Общий pacing/cooldown не даёт потокам одновременно
+        # продолжать долбить API после ответа 429.
+        self._request_lock = threading.Lock()
+        self._next_request_at = 0.0
+        self._cooldown_until = 0.0
 
     # ── internal ──────────────────────────────────────────────────────────────
 
+    def _wait_for_request_slot(self) -> None:
+        while True:
+            with self._request_lock:
+                now = time.monotonic()
+                wait_until = max(self._next_request_at, self._cooldown_until)
+                if wait_until <= now:
+                    self._next_request_at = now + MIN_REQUEST_INTERVAL
+                    return
+                delay = wait_until - now
+            # Не держим lock во время ожидания: полученный другим потоком 429
+            # должен иметь возможность продлить cooldown немедленно.
+            time.sleep(delay)
+
+    @staticmethod
+    def _retry_delay(response: httpx.Response, attempt: int) -> float:
+        """Учитывает Retry-After; при его отсутствии использует backoff 1,2,4..."""
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.5, min(float(retry_after), 60.0))
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                    return max(0.5, min(seconds, 60.0))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        return min(2 ** attempt, 30.0)
+
+    def _extend_cooldown(self, seconds: float) -> None:
+        with self._request_lock:
+            self._cooldown_until = max(
+                self._cooldown_until, time.monotonic() + seconds
+            )
+
+    @staticmethod
+    def _raise_for_status(response: httpx.Response) -> None:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            # Текст ответа Huntflow часто содержит конкретную причину 400/403,
+            # поэтому не теряем его в CLI-логе.
+            detail = (response.text or "").strip()
+            if detail:
+                detail = detail[:1500]
+                raise httpx.HTTPStatusError(
+                    f"{exc} | response: {detail}",
+                    request=exc.request,
+                    response=response,
+                ) from exc
+            raise
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json: dict | None = None,
+    ) -> dict:
+        """HTTP-запрос с общим ограничением частоты и повторами 429/5xx.
+
+        Повтор POST используется только для идемпотентного обновления полного
+        списка меток одним и тем же payload.
+        """
+        url = f"{BASE_URL}{path}"
+        for attempt in range(MAX_HTTP_RETRIES):
+            self._wait_for_request_slot()
+            try:
+                response = httpx.request(
+                    method,
+                    url,
+                    headers=self._headers,
+                    params=params,
+                    json=json,
+                    timeout=30,
+                )
+            except httpx.TransportError:
+                if attempt >= MAX_HTTP_RETRIES - 1:
+                    raise
+                self._extend_cooldown(min(2 ** attempt, 30.0))
+                continue
+
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                if attempt >= MAX_HTTP_RETRIES - 1:
+                    self._raise_for_status(response)
+                self._extend_cooldown(self._retry_delay(response, attempt))
+                continue
+
+            self._raise_for_status(response)
+            if not response.content:
+                return {}
+            try:
+                return response.json()
+            except ValueError:
+                return {}
+
+        raise RuntimeError("HTTP retry loop завершился без ответа")
+
     def _get(self, path: str, params: dict | None = None) -> dict:
-        r = httpx.get(
-            f"{BASE_URL}{path}",
-            headers=self._headers,
-            params=params,
-            timeout=30,
-        )
-        r.raise_for_status()
-        return r.json()
+        return self._request_json("GET", path, params=params)
 
     # ── public ────────────────────────────────────────────────────────────────
 
@@ -107,48 +215,6 @@ class HFClient:
     def _chunks(values: list[int], size: int) -> list[list[int]]:
         return [values[index:index + size] for index in range(0, len(values), size)]
 
-    def applicants_by_status(
-        self,
-        account_id: int,
-        status_id: int,
-        count: int = 100,
-        scan_limit: int | None = None,
-    ) -> list[dict]:
-        """Возвращает список кандидатов, сейчас находящихся на указанном этапе."""
-        if scan_limit is not None and scan_limit < 1:
-            raise ValueError("scan_limit должен быть больше нуля")
-
-        out: list[dict] = []
-        seen_ids: set[int] = set()
-        page = 1
-        page_size = min(count, scan_limit) if scan_limit is not None else count
-
-        while True:
-            data = self._get(
-                f"/accounts/{account_id}/applicants",
-                params={"status": status_id, "count": page_size, "page": page},
-            )
-            items = data.get("items", [])
-            if not items:
-                break
-
-            for applicant in items:
-                try:
-                    applicant_id = int(applicant["id"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if applicant_id not in seen_ids:
-                    seen_ids.add(applicant_id)
-                    out.append(applicant)
-                    if scan_limit is not None and len(out) >= scan_limit:
-                        return out
-
-            if len(items) < page_size:
-                break
-            page += 1
-
-        return out
-
     def applicants_by_status_cursor(
         self,
         account_id: int,
@@ -228,13 +294,11 @@ class HFClient:
     ) -> None:
         """Устанавливает список меток кандидата через Huntflow API v2.
 
-        Маршрут /applicants/{id}/tags используется в работающих интеграциях,
-        но отдельно не описан в публичной справке Huntflow.
+        POST перезаписывает список целиком, поэтому вызывающий код должен
+        передавать объединение текущих меток и новой метки.
         """
-        response = httpx.post(
-            f"{BASE_URL}/accounts/{account_id}/applicants/{applicant_id}/tags",
-            headers=self._headers,
+        self._request_json(
+            "POST",
+            f"/accounts/{account_id}/applicants/{applicant_id}/tags",
             json={"tags": sorted(set(tag_ids))},
-            timeout=30,
         )
-        response.raise_for_status()

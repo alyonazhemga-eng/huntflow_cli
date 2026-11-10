@@ -473,7 +473,7 @@ def logout() -> None:
     auth.clear_token()
 
 
-PROFILE_FETCH_BATCH_SIZE = 20
+PROFILE_FETCH_BATCH_SIZE = 5
 
 
 def _fetch_applicant_profile(api: HFClient, account_id: int, item: dict) -> tuple[dict | None, tuple[int, str] | None]:
@@ -502,7 +502,7 @@ def _load_profiles_in_batches(
     applicants: list[dict],
     console: Console,
 ) -> tuple[list[dict], list[tuple[int, str]]]:
-    """Загружает полные карточки параллельно, партиями по 20 запросов."""
+    """Загружает полные карточки партиями с ограниченным параллелизмом."""
     profiles: list[dict] = []
     errors: list[tuple[int, str]] = []
     total = len(applicants)
@@ -527,7 +527,7 @@ def _load_profiles_in_batches(
                     processed += 1
                     status.update(
                         f"Загружаю карточки: {processed}/{total} "
-                        f"(параллельно по {PROFILE_FETCH_BATCH_SIZE})..."
+                        f"(параллельно до {PROFILE_FETCH_BATCH_SIZE}; с retry при 429)..."
                     )
 
     return profiles, errors
@@ -641,11 +641,6 @@ def tag_hires(
                 console=None,
             )
         vacancy_ids = sorted({int(vacancy["id"]) for vacancy in hire_vacancies})
-        non_open_vacancy_ids = sorted({
-            int(vacancy["id"])
-            for vacancy in hire_vacancies
-            if vacancy.get("state") != "OPEN"
-        })
         vacancy_state_counts = {
             state: sum(1 for vacancy in hire_vacancies if vacancy.get("state") == state)
             for state in HIRE_VACANCY_STATES
@@ -662,59 +657,24 @@ def tag_hires(
                 "Не найдены вакансии в состояниях OPEN, CLOSED или HOLD. Поиск остановлен."
             )
 
-        # В current-only сохраняем быстрый GET /applicants для основной выборки.
-        # Все неоткрытые вакансии дополнительно проверяем через документированный
-        # search_by_cursor с vacancy[]: поддержка vacancy[] у обычного GET
-        # /applicants в доступной спецификации явно не подтверждена.
+        # Для обоих режимов используем документированный v2 search_by_cursor.
+        # GET /accounts/{id}/applicants не является подтверждённым v2-маршрутом
+        # для текущего API; ранее он возвращал 400. Различается только флаг
+        # only_current_status. Все состояния вакансий включены через vacancy[].
+        with console.status("Ищу кандидатов через search_by_cursor по всем состояниям вакансий..."):
+            search_items = api.applicants_by_status_cursor(
+                account_id,
+                stage_id,
+                only_current_status=current_only,
+                scan_limit=scan_limit,
+                vacancy_ids=vacancy_ids,
+            )
+        profiles, profile_errors = _load_profiles_in_batches(
+            api, account_id, search_items, console
+        )
         if current_only:
-            with console.status("Получаю кандидатов текущего этапа..."):
-                current_items = api.applicants_by_status(
-                    account_id,
-                    stage_id,
-                    scan_limit=scan_limit,
-                )
-
-            closed_search_items: list[dict] = []
-            closed_profiles: list[dict] = []
-            profile_errors: list[tuple[int, str]] = []
-            current_ids = {
-                int(item["id"])
-                for item in current_items
-                if isinstance(item, dict) and item.get("id") is not None
-            }
-            remaining_scan = (
-                max(0, scan_limit - len(current_ids))
-                if scan_limit is not None
-                else None
-            )
-            if non_open_vacancy_ids and (remaining_scan is None or remaining_scan > 0):
-                with console.status("Дополнительно ищу текущий этап на неоткрытых вакансиях..."):
-                    closed_search_items = api.applicants_by_status_cursor(
-                        account_id,
-                        stage_id,
-                        only_current_status=True,
-                        scan_limit=remaining_scan,
-                        vacancy_ids=non_open_vacancy_ids,
-                    )
-                closed_profiles, profile_errors = _load_profiles_in_batches(
-                    api, account_id, closed_search_items, console
-                )
-
-            search_items = current_items + closed_search_items
-            profiles = current_items + closed_profiles
-            search_source = "GET /applicants + search_by_cursor (CLOSED/HOLD vacancies)"
+            search_source = "GET /accounts/{id}/applicants/search_by_cursor (only_current_status=true; OPEN + CLOSED + HOLD)"
         else:
-            with console.status("Ищу кандидатов через search_by_cursor по всем состояниям вакансий..."):
-                search_items = api.applicants_by_status_cursor(
-                    account_id,
-                    stage_id,
-                    only_current_status=False,
-                    scan_limit=scan_limit,
-                    vacancy_ids=vacancy_ids,
-                )
-            profiles, profile_errors = _load_profiles_in_batches(
-                api, account_id, search_items, console
-            )
             search_source = "GET /applicants/search_by_cursor (OPEN + CLOSED + HOLD vacancies)"
     except click.ClickException:
         raise
@@ -743,7 +703,8 @@ def tag_hires(
         if isinstance(item, dict) and item.get("id") is not None
     })
     search_summary.add_row(f"Получено через {search_source}", str(unique_search_count))
-    search_summary.add_row("Проверено кандидатов", str(unique_search_count))
+    search_summary.add_row("Полные карточки загружены", str(len(profiles)))
+    search_summary.add_row("Проверено кандидатов", str(len(profiles)))
     if scan_limit and len(search_items) >= scan_limit:
         search_summary.add_row(
             "Ограничение поиска",
