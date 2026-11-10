@@ -75,6 +75,26 @@ class FindRecentHiresTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertFalse(result[0].tags_known)
 
+    def test_duplicate_records_keep_known_tags_when_one_record_omits_tags(self):
+        applicants = [
+            {
+                "id": 107,
+                "links": [{"status": self.stage_id, "vacancy": 510, "changed": "2026-11-02T18:00:00+00:00"}],
+            },
+            {
+                "id": 107,
+                "links": [{"status": self.stage_id, "vacancy": 511, "changed": "2026-11-02T19:00:00+00:00"}],
+                "tags": [{"tag": 700}],
+            },
+        ]
+
+        result = find_recent_hires(applicants, self.stage_id, hours=24, now=self.now)
+
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0].tags_known)
+        self.assertEqual(result[0].existing_tag_ids, (700,))
+        self.assertEqual(result[0].vacancy_ids, (510, 511))
+
     def test_deduplicates_applicants_and_collects_vacancies(self):
         applicants = [{
             "id": 104,

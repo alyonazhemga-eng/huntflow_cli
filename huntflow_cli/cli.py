@@ -34,6 +34,7 @@ from huntflow_cli.api.sync_client import HFClient
 from huntflow_cli.models import CandidateRow, Stage, Vacancy, STAGE_MAP
 
 console = Console()
+HIRE_VACANCY_STATES = ("OPEN", "CLOSED", "HOLD")
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
@@ -629,33 +630,94 @@ def tag_hires(
     else:
         console.print("[dim]Фильтр: кандидат когда-либо находился на этом этапе; дату перехода проверяем по истории[/dim]")
 
-    # 1. В current-only обычный список уже содержит links[].changed и tags[].tag,
-    # поэтому не нужно запрашивать отдельную карточку каждого кандидата.
-    # В историческом режиме cursor endpoint возвращает краткую выдачу —
-    # полные профили загружаем ограниченными параллельными партиями по 20.
+    # Явно перечисляем вакансии доступных состояний. В историческом поиске
+    # передаём их IDs через vacancy[]; в current-only закрытые/неоткрытые
+    # вакансии дополнительно проверяем через cursor API.
     try:
+        with console.status("Загружаю открытые, закрытые и приостановленные вакансии..."):
+            hire_vacancies = api.vacancies(
+                account_id,
+                states=list(HIRE_VACANCY_STATES),
+                console=None,
+            )
+        vacancy_ids = sorted({int(vacancy["id"]) for vacancy in hire_vacancies})
+        non_open_vacancy_ids = sorted({
+            int(vacancy["id"])
+            for vacancy in hire_vacancies
+            if vacancy.get("state") != "OPEN"
+        })
+        vacancy_state_counts = {
+            state: sum(1 for vacancy in hire_vacancies if vacancy.get("state") == state)
+            for state in HIRE_VACANCY_STATES
+        }
+        console.print(
+            "Вакансии для поиска: "
+            f"[green]{vacancy_state_counts['OPEN']} открытых[/green], "
+            f"[cyan]{vacancy_state_counts['CLOSED']} закрытых[/cyan], "
+            f"[yellow]{vacancy_state_counts['HOLD']} приостановленных[/yellow] "
+            f"(всего {len(vacancy_ids)})"
+        )
+        if not vacancy_ids:
+            raise click.ClickException(
+                "Не найдены вакансии в состояниях OPEN, CLOSED или HOLD. Поиск остановлен."
+            )
+
+        # В current-only сохраняем быстрый GET /applicants для основной выборки.
+        # Все неоткрытые вакансии дополнительно проверяем через документированный
+        # search_by_cursor с vacancy[]: поддержка vacancy[] у обычного GET
+        # /applicants в доступной спецификации явно не подтверждена.
         if current_only:
-            with console.status("Получаю кандидатов текущего этапа из GET /applicants..."):
-                search_items = api.applicants_by_status(
+            with console.status("Получаю кандидатов текущего этапа..."):
+                current_items = api.applicants_by_status(
                     account_id,
                     stage_id,
                     scan_limit=scan_limit,
                 )
-            profiles = search_items
+
+            closed_search_items: list[dict] = []
+            closed_profiles: list[dict] = []
             profile_errors: list[tuple[int, str]] = []
-            search_source = "GET /applicants (фильтр status)"
+            current_ids = {
+                int(item["id"])
+                for item in current_items
+                if isinstance(item, dict) and item.get("id") is not None
+            }
+            remaining_scan = (
+                max(0, scan_limit - len(current_ids))
+                if scan_limit is not None
+                else None
+            )
+            if non_open_vacancy_ids and (remaining_scan is None or remaining_scan > 0):
+                with console.status("Дополнительно ищу текущий этап на неоткрытых вакансиях..."):
+                    closed_search_items = api.applicants_by_status_cursor(
+                        account_id,
+                        stage_id,
+                        only_current_status=True,
+                        scan_limit=remaining_scan,
+                        vacancy_ids=non_open_vacancy_ids,
+                    )
+                closed_profiles, profile_errors = _load_profiles_in_batches(
+                    api, account_id, closed_search_items, console
+                )
+
+            search_items = current_items + closed_search_items
+            profiles = current_items + closed_profiles
+            search_source = "GET /applicants + search_by_cursor (CLOSED/HOLD vacancies)"
         else:
-            with console.status("Ищу кандидатов через search_by_cursor..."):
+            with console.status("Ищу кандидатов через search_by_cursor по всем состояниям вакансий..."):
                 search_items = api.applicants_by_status_cursor(
                     account_id,
                     stage_id,
                     only_current_status=False,
                     scan_limit=scan_limit,
+                    vacancy_ids=vacancy_ids,
                 )
             profiles, profile_errors = _load_profiles_in_batches(
                 api, account_id, search_items, console
             )
-            search_source = "GET /applicants/search_by_cursor"
+            search_source = "GET /applicants/search_by_cursor (OPEN + CLOSED + HOLD vacancies)"
+    except click.ClickException:
+        raise
     except Exception as exc:
         console.print(f"[red]Не удалось выполнить поиск кандидатов: {exc}[/red]")
         raise click.ClickException("Запрос поиска Huntflow завершился ошибкой") from exc
@@ -676,8 +738,12 @@ def tag_hires(
     search_summary = Table(show_header=False, box=None, padding=(0, 1))
     search_summary.add_column("Показатель", style="dim")
     search_summary.add_column("Количество", justify="right", style="bold")
-    search_summary.add_row(f"Получено через {search_source}", str(len(search_items)))
-    search_summary.add_row("Проверено кандидатов", str(len(search_items)))
+    unique_search_count = len({
+        int(item["id"]) for item in search_items
+        if isinstance(item, dict) and item.get("id") is not None
+    })
+    search_summary.add_row(f"Получено через {search_source}", str(unique_search_count))
+    search_summary.add_row("Проверено кандидатов", str(unique_search_count))
     if scan_limit and len(search_items) >= scan_limit:
         search_summary.add_row(
             "Ограничение поиска",

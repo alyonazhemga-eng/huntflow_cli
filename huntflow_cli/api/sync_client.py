@@ -37,7 +37,7 @@ class HFClient:
     ) -> list[dict]:
         """
         Возвращает вакансии аккаунта.
-        Если states не указан — запрашивает без параметра state (OPEN и CLOSED).
+        Если states не указан — запрашивает без фильтра по состоянию вакансии.
         Если states указан — для каждого состояния выполняет отдельный запрос
         и объединяет результаты.
         При передаче объекта console (rich) выводит прогресс загрузки.
@@ -46,10 +46,11 @@ class HFClient:
         seen_ids: set[int] = set()
         states_to_fetch = states if states else [None]  # None → без параметра state
 
+        page_size = 100  # Максимум по документации Huntflow
         for state in states_to_fetch:
             page = 1
             while True:
-                params = {"count": 30, "page": page}
+                params = {"count": page_size, "page": page}
                 if state is not None:
                     params["state"] = state
 
@@ -69,8 +70,14 @@ class HFClient:
                         f"[dim]Загружено вакансий: {len(out)} (стр. {page})[/dim]"
                     )
 
-                # последняя страница?
-                if len(items) < 30:
+                # Используем total_pages, если сервер его вернул; иначе
+                # определяем конец списка по размеру страницы.
+                total_pages = data.get("total_pages")
+                try:
+                    has_more_pages = page < int(total_pages) if total_pages is not None else len(items) == page_size
+                except (TypeError, ValueError):
+                    has_more_pages = len(items) == page_size
+                if not has_more_pages:
                     break
                 page += 1
 
@@ -96,19 +103,18 @@ class HFClient:
         except Exception:
             return []
 
+    @staticmethod
+    def _chunks(values: list[int], size: int) -> list[list[int]]:
+        return [values[index:index + size] for index in range(0, len(values), size)]
+
     def applicants_by_status(
         self,
         account_id: int,
         status_id: int,
-        count: int = 30,
+        count: int = 100,
         scan_limit: int | None = None,
     ) -> list[dict]:
-        """
-        Возвращает кандидатов, которые сейчас находятся на указанном этапе.
-
-        В ответе Huntflow links[].changed содержит время последнего перехода
-        по конкретной вакансии, а tags[].tag — ID назначенной метки.
-        """
+        """Возвращает список кандидатов, сейчас находящихся на указанном этапе."""
         if scan_limit is not None and scan_limit < 1:
             raise ValueError("scan_limit должен быть больше нуля")
 
@@ -143,7 +149,6 @@ class HFClient:
 
         return out
 
-
     def applicants_by_status_cursor(
         self,
         account_id: int,
@@ -151,55 +156,61 @@ class HFClient:
         count: int = 100,
         only_current_status: bool = False,
         scan_limit: int | None = None,
+        vacancy_ids: list[int] | None = None,
     ) -> list[dict]:
-        """
-        Ищет кандидатов через официальный search_by_cursor.
+        """Ищет кандидатов через search_by_cursor по статусу и группам вакансий.
 
-        При only_current_status=False API возвращает кандидатов, которые
-        когда-либо находились на этом этапе. Дату перехода затем проверяем
+        only_current_status=False возвращает кандидатов, которые когда-либо
+        находились на этапе в переданной вакансии. Дату перехода затем проверяем
         по links[].changed в полной карточке кандидата.
         """
         if scan_limit is not None and scan_limit < 1:
             raise ValueError("scan_limit должен быть больше нуля")
 
-        out: list[dict] = []
-        seen_ids: set[int] = set()
-        seen_cursors: set[str] = set()
-        cursor: str | None = None
-        page_size = min(count, scan_limit) if scan_limit is not None else count
+        unique_vacancy_ids = sorted({int(value) for value in vacancy_ids or []})
+        vacancy_batches = self._chunks(unique_vacancy_ids, 100) if unique_vacancy_ids else [None]
 
-        while True:
-            params: dict = {
-                "status": [status_id],
-                "count": page_size,
-                "only_current_status": only_current_status,
-            }
-            if cursor:
-                params["next_page_cursor"] = cursor
+        out: dict[int, dict] = {}
+        for vacancy_batch in vacancy_batches:
+            seen_cursors: set[str] = set()
+            cursor: str | None = None
+            while True:
+                remaining = scan_limit - len(out) if scan_limit is not None else count
+                if remaining <= 0:
+                    return list(out.values())
+                page_size = min(count, remaining) if scan_limit is not None else count
+                params: dict = {
+                    "status": [status_id],
+                    "count": page_size,
+                    "only_current_status": only_current_status,
+                }
+                if vacancy_batch is not None:
+                    params["vacancy"] = vacancy_batch
+                if cursor:
+                    params["next_page_cursor"] = cursor
 
-            data = self._get(
-                f"/accounts/{account_id}/applicants/search_by_cursor",
-                params=params,
-            )
-            items = data.get("items", [])
-            for applicant in items:
-                try:
-                    applicant_id = int(applicant["id"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if applicant_id not in seen_ids:
-                    seen_ids.add(applicant_id)
-                    out.append(applicant)
+                data = self._get(
+                    f"/accounts/{account_id}/applicants/search_by_cursor",
+                    params=params,
+                )
+                items = data.get("items", [])
+                for applicant in items:
+                    try:
+                        applicant_id = int(applicant["id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if applicant_id not in out:
+                        out[applicant_id] = applicant
                     if scan_limit is not None and len(out) >= scan_limit:
-                        return out
+                        return list(out.values())
 
-            next_cursor = data.get("next_page_cursor")
-            if not next_cursor or not items or next_cursor in seen_cursors:
-                break
-            seen_cursors.add(next_cursor)
-            cursor = str(next_cursor)
+                next_cursor = data.get("next_page_cursor")
+                if not next_cursor or not items or next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = str(next_cursor)
 
-        return out
+        return list(out.values())
 
     def get_applicant(self, account_id: int, applicant_id: int) -> dict:
         """Возвращает полную карточку кандидата, включая историю этапов и метки."""

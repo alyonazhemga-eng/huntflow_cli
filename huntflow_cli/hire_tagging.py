@@ -141,7 +141,7 @@ def find_recent_hires(
                 changed_at=max(candidate.changed_at, previous.changed_at),
                 vacancy_ids=tuple(sorted(set(candidate.vacancy_ids) | set(previous.vacancy_ids))),
                 existing_tag_ids=tuple(sorted(set(candidate.existing_tag_ids) | set(previous.existing_tag_ids))),
-                tags_known=candidate.tags_known and previous.tags_known,
+                tags_known=candidate.tags_known or previous.tags_known,
             )
         found[applicant_id] = candidate
 
