@@ -496,16 +496,19 @@ def _fetch_applicant_profile(api: HFClient, account_id: int, item: dict) -> tupl
         return None, (failed_id, str(exc))
 
 
-def _print_candidate_preview(
+def _print_candidate_table(
     candidates: list[HireCandidate],
     console: Console,
+    *,
+    title: str,
+    empty_message: str,
 ) -> None:
-    """Показывает точный список кандидатов, которым будет назначена метка."""
+    """Выводит кандидатов с ID, ФИО и временем перехода на этап."""
     if not candidates:
-        console.print("[yellow]Список кандидатов для назначения пуст.[/yellow]")
+        console.print(f"[dim]{empty_message}[/dim]")
         return
 
-    table = Table(title=f"Кандидаты для назначения метки ({len(candidates)})")
+    table = Table(title=f"{title} ({len(candidates)})")
     table.add_column("№", justify="right", style="dim", width=4)
     table.add_column("ID", style="cyan", width=12)
     table.add_column("Фамилия", min_width=18)
@@ -523,6 +526,19 @@ def _print_candidate_preview(
         )
 
     console.print(table)
+
+
+def _print_candidate_preview(
+    candidates: list[HireCandidate],
+    console: Console,
+) -> None:
+    """Показывает точный список кандидатов, которым будет назначена метка."""
+    _print_candidate_table(
+        candidates,
+        console,
+        title="Кандидаты для назначения метки",
+        empty_message="Список кандидатов для назначения пуст.",
+    )
 
 
 def _load_profiles_in_batches(
@@ -883,19 +899,35 @@ def _run_tag_hires(
 
     console.rule("Назначение метки")
     console.print(f"Выбрана метка: [cyan]{selected_tag_name}[/cyan] (ID {tag_id})")
-    console.print(f"Уже имеют эту метку — пропуск: [yellow]{len(already_has_selected_tag)}[/yellow]")
+
+    # Сначала показываем кандидатов, которых не нужно менять: целевая метка
+    # у них уже есть. Этот список не ограничивается --limit, поскольку все
+    # такие кандидаты в любом случае будут пропущены.
+    console.print(
+        f"Уже имеют эту метку — пропуск: "
+        f"[yellow]{len(already_has_selected_tag)}[/yellow]"
+    )
+    _print_candidate_table(
+        already_has_selected_tag,
+        console,
+        title="Кандидаты с уже установленной меткой — будут пропущены",
+        empty_message="Таких кандидатов нет.",
+    )
+
     console.print(f"Нужно добавить метку: [bold green]{len(eligible)}[/bold green]")
+    if limit and len(eligible) > limit:
+        console.print(
+            f"В этом запуске по --limit будут обработаны "
+            f"[bold]{len(candidates_to_process)}[/bold] из {len(eligible)} кандидатов."
+        )
     if cannot_safely_update:
         console.print(
             f"[yellow]Пропущено из-за неизвестного списка существующих меток: "
             f"{len(cannot_safely_update)}[/yellow]"
         )
-    if limit and len(eligible) > limit:
-        console.print(f"В этом запуске будет обработано: {len(candidates_to_process)} из {len(eligible)}")
 
-    # Показываем конкретных кандидатов ДО подтверждения, чтобы пользователь
-    # видел ФИО и ID тех, кому планируется назначить метку. В dry-run также
-    # выводим этот же список, поскольку именно он является результатом проверки.
+    # Показываем точный список кандидатов, которым метка будет назначена
+    # после подтверждения. В dry-run он также отображается.
     _print_candidate_preview(candidates_to_process, console)
 
     if dry_run:
