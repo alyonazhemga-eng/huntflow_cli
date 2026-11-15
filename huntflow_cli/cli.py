@@ -10,7 +10,7 @@ huntflow-cli — точка входа Click.
 
 import asyncio
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -473,7 +473,7 @@ def logout() -> None:
     auth.clear_token()
 
 
-PROFILE_FETCH_BATCH_SIZE = 5
+DEFAULT_PROFILE_WORKERS = 10
 
 
 def _fetch_applicant_profile(api: HFClient, account_id: int, item: dict) -> tuple[dict | None, tuple[int, str] | None]:
@@ -501,34 +501,65 @@ def _load_profiles_in_batches(
     account_id: int,
     applicants: list[dict],
     console: Console,
+    workers: int = DEFAULT_PROFILE_WORKERS,
 ) -> tuple[list[dict], list[tuple[int, str]]]:
-    """Загружает полные карточки партиями с ограниченным параллелизмом."""
+    """Загружает карточки с непрерывным пулом ограниченного размера.
+
+    В отличие от фиксированных партий по N карточек, следующий кандидат
+    отправляется в пул сразу после освобождения любого worker. Число активных
+    запросов при этом никогда не превышает workers.
+    """
+    if workers < 1:
+        raise ValueError("workers должен быть не меньше 1")
+
     profiles: list[dict] = []
     errors: list[tuple[int, str]] = []
     total = len(applicants)
     if not total:
         return profiles, errors
 
-    with console.status(f"Загружаю карточки: 0/{total} (параллельно по {PROFILE_FETCH_BATCH_SIZE})...") as status:
-        with ThreadPoolExecutor(max_workers=PROFILE_FETCH_BATCH_SIZE) as executor:
+    applicant_iter = iter(applicants)
+    with console.status(
+        f"Загружаю карточки: 0/{total} "
+        f"(параллельно до {workers}; адаптивный лимит API)..."
+    ) as status:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            pending = {}
+
+            # Заполняем начальное окно задач.
+            for _ in range(min(workers, total)):
+                item = next(applicant_iter, None)
+                if item is None:
+                    break
+                future = executor.submit(_fetch_applicant_profile, api, account_id, item)
+                pending[future] = item
+
             processed = 0
-            for offset in range(0, total, PROFILE_FETCH_BATCH_SIZE):
-                batch = applicants[offset:offset + PROFILE_FETCH_BATCH_SIZE]
-                futures = [
-                    executor.submit(_fetch_applicant_profile, api, account_id, item)
-                    for item in batch
-                ]
-                for future in as_completed(futures):
+            while pending:
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    pending.pop(future, None)
                     profile, error = future.result()
                     if profile is not None:
                         profiles.append(profile)
                     if error is not None:
                         errors.append(error)
+
                     processed += 1
                     status.update(
                         f"Загружаю карточки: {processed}/{total} "
-                        f"(параллельно до {PROFILE_FETCH_BATCH_SIZE}; с retry при 429)..."
+                        f"(параллельно до {workers}; "
+                        f"лимит {api.current_rps:.2f} req/s)..."
                     )
+
+                    # Сразу подменяем завершённую задачу следующей, не ждём
+                    # окончания всей партии и не оставляем worker без работы.
+                    item = next(applicant_iter, None)
+                    if item is not None:
+                        next_future = executor.submit(
+                            _fetch_applicant_profile, api, account_id, item
+                        )
+                        pending[next_future] = item
 
     return profiles, errors
 
@@ -588,6 +619,13 @@ def _load_profiles_in_batches(
     default=False,
     help="Искать только кандидатов, которые сейчас находятся на указанном этапе.",
 )
+@click.option(
+    "--profile-workers", "-w",
+    default=DEFAULT_PROFILE_WORKERS,
+    show_default=True,
+    type=click.IntRange(min=1, max=64),
+    help="Количество одновременно загружаемых карточек кандидатов (1–64).",
+)
 def tag_hires(
     tag_id: Optional[int],
     stage_id: int,
@@ -598,6 +636,7 @@ def tag_hires(
     dry_run: bool,
     assume_yes: bool,
     current_only: bool,
+    profile_workers: int,
 ) -> None:
     """Найти недавние переходы на этап «Вышел на работу» и добавить выбранную метку."""
     console.print(Panel.fit(
@@ -606,6 +645,10 @@ def tag_hires(
     ))
     if dry_run:
         console.print("[yellow]Режим dry-run: изменения в Huntflow выполняться не будут[/yellow]")
+    console.print(
+        f"Параллельная загрузка карточек: [cyan]{profile_workers}[/cyan] "
+        "(адаптивный лимит API: старт 8, максимум 9 запросов/сек)"
+    )
     if limit:
         console.print(
             f"[yellow]Лимит назначения: не более {limit} кандидатов "
@@ -618,7 +661,39 @@ def tag_hires(
         )
 
     token = auth.get_token()
-    api = HFClient(token)
+    api = HFClient(token, max_connections=profile_workers + 5)
+    try:
+        _run_tag_hires(
+            api=api,
+            tag_id=tag_id,
+            stage_id=stage_id,
+            hours=hours,
+            output=output,
+            limit=limit,
+            scan_limit=scan_limit,
+            dry_run=dry_run,
+            assume_yes=assume_yes,
+            current_only=current_only,
+            profile_workers=profile_workers,
+        )
+    finally:
+        api.close()
+
+
+def _run_tag_hires(
+    *,
+    api: HFClient,
+    tag_id: Optional[int],
+    stage_id: int,
+    hours: float,
+    output: Optional[str],
+    limit: Optional[int],
+    scan_limit: Optional[int],
+    dry_run: bool,
+    assume_yes: bool,
+    current_only: bool,
+    profile_workers: int,
+) -> None:
     account = pick_account(api)
     account_id: int = account["id"]
 
@@ -670,7 +745,7 @@ def tag_hires(
                 vacancy_ids=vacancy_ids,
             )
         profiles, profile_errors = _load_profiles_in_batches(
-            api, account_id, search_items, console
+            api, account_id, search_items, console, workers=profile_workers
         )
         if current_only:
             search_source = "GET /accounts/{id}/applicants/search_by_cursor (only_current_status=true; OPEN + CLOSED + HOLD)"

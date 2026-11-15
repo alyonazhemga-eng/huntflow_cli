@@ -3,12 +3,15 @@ from unittest.mock import patch
 
 import httpx
 
-from huntflow_cli.api.sync_client import HFClient
+from huntflow_cli.api.sync_client import AdaptiveRateLimiter, HFClient
 
 
 class HFClientHireTests(unittest.TestCase):
     def setUp(self):
         self.api = HFClient("test-token")
+
+    def tearDown(self):
+        self.api.close()
 
     def test_applicants_by_status_cursor_uses_official_endpoint_and_paginates(self):
         pages = [
@@ -98,7 +101,7 @@ class HFClientHireTests(unittest.TestCase):
             json={"id": 123},
             request=httpx.Request("GET", url),
         )
-        with patch("huntflow_cli.api.sync_client.httpx.request", side_effect=[rate_limited, success]) as request, \
+        with patch.object(self.api._http, "request", side_effect=[rate_limited, success]) as request, \
              patch.object(self.api, "_wait_for_request_slot"):
             result = self.api.get_applicant(10, 123)
 
@@ -113,12 +116,87 @@ class HFClientHireTests(unittest.TestCase):
             json={"error": "invalid status filter"},
             request=httpx.Request("GET", url),
         )
-        with patch("huntflow_cli.api.sync_client.httpx.request", return_value=bad_request), \
+        with patch.object(self.api._http, "request", return_value=bad_request), \
              patch.object(self.api, "_wait_for_request_slot"):
             with self.assertRaises(httpx.HTTPStatusError) as raised:
                 self.api._get("/accounts/10/applicants")
 
         self.assertIn("invalid status filter", str(raised.exception))
+
+    def test_429_uses_linear_delay_and_allows_15_retries(self):
+        url = "https://api.huntflow.ru/v2/accounts/10/applicants/123"
+        responses = [
+            httpx.Response(
+                429,
+                request=httpx.Request("GET", url),
+            )
+            for _ in range(16)  # исходная попытка + 15 повторов
+        ]
+        with patch.object(self.api._http, "request", side_effect=responses) as request, \
+             patch.object(self.api, "_wait_for_request_slot"), \
+             patch.object(self.api._rate_limiter, "record_rate_limit") as rate_limited:
+            with self.assertRaises(httpx.HTTPStatusError):
+                self.api.get_applicant(10, 123)
+
+        self.assertEqual(request.call_count, 16)
+        self.assertEqual(
+            [call.args[0] for call in rate_limited.call_args_list],
+            [float(value) for value in range(1, 16)],
+        )
+
+    def test_httpx_client_is_reused_and_can_be_closed(self):
+        url = "https://api.huntflow.ru/v2/accounts/10"
+        success_responses = [
+            httpx.Response(200, json={"items": []}, request=httpx.Request("GET", url)),
+            httpx.Response(200, json={"items": []}, request=httpx.Request("GET", url)),
+        ]
+        shared_client = self.api._http
+        with patch.object(shared_client, "request", side_effect=success_responses) as request:
+            self.api._get("/accounts")
+            self.api._get("/accounts")
+
+        self.assertIs(self.api._http, shared_client)
+        self.assertEqual(request.call_count, 2)
+        self.api.close()
+        self.assertTrue(shared_client.is_closed)
+        with self.assertRaises(RuntimeError):
+            self.api._get("/accounts")
+
+    def test_adaptive_rate_increases_after_successes_and_decreases_after_429(self):
+        limiter = AdaptiveRateLimiter(initial_rps=8, max_rps=9)
+        self.assertEqual(limiter.current_rps, 8.0)
+
+        for _ in range(20):
+            limiter.record_success()
+        self.assertEqual(limiter.current_rps, 8.25)
+
+        for _ in range(60):
+            limiter.record_success()
+        self.assertEqual(limiter.current_rps, 9.0)
+
+        limiter.record_rate_limit(2.0)
+        self.assertAlmostEqual(limiter.current_rps, 6.3)
+        self.assertGreater(limiter.cooldown_until, 0)
+
+    def test_adaptive_rate_limiter_paces_request_starts(self):
+        limiter = AdaptiveRateLimiter(initial_rps=2, max_rps=2)
+        clock = {"now": 100.0}
+
+        def fake_sleep(delay):
+            clock["now"] += delay
+
+        with patch("huntflow_cli.api.sync_client.time.monotonic", side_effect=lambda: clock["now"]), \
+             patch("huntflow_cli.api.sync_client.time.sleep", side_effect=fake_sleep):
+            limiter.acquire()
+            limiter.acquire()
+
+        self.assertAlmostEqual(clock["now"], 100.5)
+
+    def test_adaptive_rate_rejects_invalid_configuration(self):
+        with self.assertRaises(ValueError):
+            AdaptiveRateLimiter(initial_rps=10, max_rps=9)
+        with self.assertRaises(ValueError):
+            AdaptiveRateLimiter(initial_rps=0)
 
     def test_vacancies_fetches_requested_states(self):
         pages = [
