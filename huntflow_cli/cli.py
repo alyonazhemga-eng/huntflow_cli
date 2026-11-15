@@ -496,6 +496,35 @@ def _fetch_applicant_profile(api: HFClient, account_id: int, item: dict) -> tupl
         return None, (failed_id, str(exc))
 
 
+def _print_candidate_preview(
+    candidates: list[HireCandidate],
+    console: Console,
+) -> None:
+    """Показывает точный список кандидатов, которым будет назначена метка."""
+    if not candidates:
+        console.print("[yellow]Список кандидатов для назначения пуст.[/yellow]")
+        return
+
+    table = Table(title=f"Кандидаты для назначения метки ({len(candidates)})")
+    table.add_column("№", justify="right", style="dim", width=4)
+    table.add_column("ID", style="cyan", width=12)
+    table.add_column("Фамилия", min_width=18)
+    table.add_column("Имя", min_width=14)
+    table.add_column("Переход на этап (UTC)", style="dim")
+
+    for index, candidate in enumerate(candidates, start=1):
+        changed_at = candidate.changed_at.strftime("%Y-%m-%d %H:%M:%S")
+        table.add_row(
+            str(index),
+            str(candidate.applicant_id),
+            candidate.last_name or "—",
+            candidate.first_name or "—",
+            changed_at,
+        )
+
+    console.print(table)
+
+
 def _load_profiles_in_batches(
     api: HFClient,
     account_id: int,
@@ -863,6 +892,11 @@ def _run_tag_hires(
         )
     if limit and len(eligible) > limit:
         console.print(f"В этом запуске будет обработано: {len(candidates_to_process)} из {len(eligible)}")
+
+    # Показываем конкретных кандидатов ДО подтверждения, чтобы пользователь
+    # видел ФИО и ID тех, кому планируется назначить метку. В dry-run также
+    # выводим этот же список, поскольку именно он является результатом проверки.
+    _print_candidate_preview(candidates_to_process, console)
 
     if dry_run:
         console.print(f"[bold]Кандидатов к назначению (dry-run): {len(candidates_to_process)}[/bold]")
